@@ -38,6 +38,8 @@ public:
                    NormalisableRange<float> (5.0f, 2000.0f, 1.0f, 0.4f), 80.0f));
         l.add (std::make_unique<AudioParameterFloat> (ParameterID { "volume", 1 }, "Volume",
                    NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.7f));
+        l.add (std::make_unique<AudioParameterFloat> (ParameterID { "pitch", 1 }, "Pitch (semitones)",
+                   NormalisableRange<float> (-24.0f, 24.0f, 0.01f), 0.0f));
         return l;
     }
 
@@ -64,6 +66,8 @@ public:
         hostSr = sr;
         startSm.reset (sr, 0.02);
         startSm.setCurrentAndTargetValue (get ("start"));
+        pitchSm.reset (sr, 0.02);
+        pitchSm.setCurrentAndTargetValue (get ("pitch"));
         for (auto& v : voices) v.active = false;
     }
     void releaseResources() override {}
@@ -148,6 +152,7 @@ public:
             rev = get ("reverse") > 0.5f;
             vol = get ("volume");
             startSm.setTargetValue (get ("start"));
+            pitchSm.setTargetValue (get ("pitch"));
             relStep = 1.0 / juce::jmax (1.0, (double) get ("release") * 0.001 * hostSr);
             atkStep = 1.0 / (0.002 * hostSr);
         }
@@ -226,14 +231,15 @@ private:
         {
             const int e = juce::jmin (c + 32, to);
             const float sp = startSm.skip (e - c);
+            const float pt = pitchSm.skip (e - c);
             const int st = juce::jlimit (0, juce::jmax (0, total - reg.len), (int) std::lround ((double) sp * 0.01 * total));
 
             for (auto& v : voices)
             {
                 if (! v.active) continue;
-                const double hz = 440.0 * std::pow (2.0, (v.note - 69) / 12.0);
+                const double hz = 440.0 * std::pow (2.0, (v.note - 69 + pt) / 12.0);
                 const double rate = modeIdx == 0 ? len * hz / hostSr
-                                                 : (cur->sr / hostSr) * std::pow (2.0, (v.note - 60) / 12.0);
+                                                 : (cur->sr / hostSr) * std::pow (2.0, (v.note - 60 + pt) / 12.0);
                 for (int i = c; i < e; ++i)
                 {
                     if (v.released) { v.env -= (float) relStep; if (v.env <= 0.0f) { v.active = false; break; } }
@@ -258,7 +264,7 @@ private:
         }
     }
 
-    juce::SmoothedValue<float> startSm;
+    juce::SmoothedValue<float> startSm, pitchSm;
     juce::AudioFormatManager fm;
     juce::SpinLock sampleLock;
     std::shared_ptr<const Sample> sample, cur;
@@ -316,11 +322,13 @@ public:
 
         setupKnob (lenKnob, lenLabel, "LOOP LENGTH");
         setupKnob (startKnob, startLabel, "POSITION");
+        setupKnob (pitchKnob, pitchLabel, "PITCH");
         setupKnob (relKnob, relLabel, "RELEASE");
         setupKnob (volKnob, volLabel, "VOLUME");
         lenKnob.setTextValueSuffix (" ms");
         startKnob.setTextValueSuffix (" %");
         relKnob.setTextValueSuffix (" ms");
+        pitchKnob.setTextValueSuffix (" st");
 
         using A = juce::AudioProcessorValueTreeState;
         revAtt   = std::make_unique<A::ButtonAttachment> (proc.apvts, "reverse", revBtn);
@@ -330,6 +338,7 @@ public:
         startAtt = std::make_unique<A::SliderAttachment> (proc.apvts, "start", startKnob);
         relAtt   = std::make_unique<A::SliderAttachment> (proc.apvts, "release", relKnob);
         volAtt   = std::make_unique<A::SliderAttachment> (proc.apvts, "volume", volKnob);
+        pitchAtt = std::make_unique<A::SliderAttachment> (proc.apvts, "pitch", pitchKnob);
 
         startTimerHz (30);
     }
@@ -435,13 +444,13 @@ public:
         divBox.setBounds (160, 262, 130, 30);
         revBtn.setBounds (300, 262, 110, 30);
 
-        const int xs[4] = { 20, 150, 280, 410 };
-        juce::Slider* k[4] = { &lenKnob, &startKnob, &relKnob, &volKnob };
-        juce::Label* l[4] = { &lenLabel, &startLabel, &relLabel, &volLabel };
-        for (int i = 0; i < 4; ++i)
+        const int xs[5] = { 20, 124, 228, 332, 436 };
+        juce::Slider* k[5] = { &lenKnob, &startKnob, &pitchKnob, &relKnob, &volKnob };
+        juce::Label* l[5] = { &lenLabel, &startLabel, &pitchLabel, &relLabel, &volLabel };
+        for (int i = 0; i < 5; ++i)
         {
-            l[i]->setBounds (xs[i], 306, 130, 16);
-            k[i]->setBounds (xs[i], 322, 130, 92);
+            l[i]->setBounds (xs[i], 306, 104, 16);
+            k[i]->setBounds (xs[i], 322, 104, 92);
         }
     }
 
@@ -521,12 +530,12 @@ private:
 
     juce::TextButton loadBtn, revBtn;
     juce::ComboBox modeBox, divBox;
-    juce::Slider lenKnob, startKnob, relKnob, volKnob;
-    juce::Label lenLabel, startLabel, relLabel, volLabel;
+    juce::Slider lenKnob, startKnob, pitchKnob, relKnob, volKnob;
+    juce::Label lenLabel, startLabel, pitchLabel, relLabel, volLabel;
 
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> revAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> modeAtt, divAtt;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> lenAtt, startAtt, relAtt, volAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> lenAtt, startAtt, pitchAtt, relAtt, volAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MicroLooperEditor)
 };
