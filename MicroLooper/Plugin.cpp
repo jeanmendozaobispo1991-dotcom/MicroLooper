@@ -31,8 +31,8 @@ public:
                    StringArray { "1/2", "1/4", "1/6", "1/8", "1/12", "1/16", "1/24", "1/32", "1/48", "1/64" }, 5));
         l.add (std::make_unique<AudioParameterFloat> (ParameterID { "length", 1 }, "Loop length (ms)",
                    NormalisableRange<float> (0.05f, 500.0f, 0.01f, 0.3f), 10.0f));
-        l.add (std::make_unique<AudioParameterFloat> (ParameterID { "start", 1 }, "Start (%)",
-                   NormalisableRange<float> (0.0f, 100.0f, 0.01f), 0.0f));
+        l.add (std::make_unique<AudioParameterFloat> (ParameterID { "start", 1 }, "Position (%)",
+                   NormalisableRange<float> (0.0f, 100.0f, 0.001f), 0.0f));
         l.add (std::make_unique<AudioParameterBool> (ParameterID { "reverse", 1 }, "Reverse", false));
         l.add (std::make_unique<AudioParameterFloat> (ParameterID { "release", 1 }, "Release (ms)",
                    NormalisableRange<float> (5.0f, 2000.0f, 1.0f, 0.4f), 80.0f));
@@ -62,6 +62,8 @@ public:
     void prepareToPlay (double sr, int) override
     {
         hostSr = sr;
+        startSm.reset (sr, 0.02);
+        startSm.setCurrentAndTargetValue (get ("start"));
         for (auto& v : voices) v.active = false;
     }
     void releaseResources() override {}
@@ -145,6 +147,7 @@ public:
             modeIdx = (int) std::lround (get ("mode"));
             rev = get ("reverse") > 0.5f;
             vol = get ("volume");
+            startSm.setTargetValue (get ("start"));
             relStep = 1.0 / juce::jmax (1.0, (double) get ("release") * 0.001 * hostSr);
             atkStep = 1.0 / (0.002 * hostSr);
         }
@@ -217,36 +220,45 @@ private:
         float* o0 = buf.getWritePointer (0);
         float* o1 = buf.getNumChannels() > 1 ? buf.getWritePointer (1) : nullptr;
         const double len = (double) reg.len;
+        const int total = cur->buf.getNumSamples();
 
-        for (auto& v : voices)
+        for (int c = from; c < to; c += 32)
         {
-            if (! v.active) continue;
-            const double hz = 440.0 * std::pow (2.0, (v.note - 69) / 12.0);
-            const double rate = modeIdx == 0 ? len * hz / hostSr
-                                             : (cur->sr / hostSr) * std::pow (2.0, (v.note - 60) / 12.0);
-            for (int i = from; i < to; ++i)
+            const int e = juce::jmin (c + 32, to);
+            const float sp = startSm.skip (e - c);
+            const int st = juce::jlimit (0, juce::jmax (0, total - reg.len), (int) std::lround ((double) sp * 0.01 * total));
+
+            for (auto& v : voices)
             {
-                if (v.released) { v.env -= (float) relStep; if (v.env <= 0.0f) { v.active = false; break; } }
-                else if (v.env < 1.0f) v.env = juce::jmin (1.0f, v.env + (float) atkStep);
+                if (! v.active) continue;
+                const double hz = 440.0 * std::pow (2.0, (v.note - 69) / 12.0);
+                const double rate = modeIdx == 0 ? len * hz / hostSr
+                                                 : (cur->sr / hostSr) * std::pow (2.0, (v.note - 60) / 12.0);
+                for (int i = c; i < e; ++i)
+                {
+                    if (v.released) { v.env -= (float) relStep; if (v.env <= 0.0f) { v.active = false; break; } }
+                    else if (v.env < 1.0f) v.env = juce::jmin (1.0f, v.env + (float) atkStep);
 
-                const double q = rev ? len - v.pos : v.pos;
-                int i0 = (int) q;
-                const float fr = (float) (q - i0);
-                i0 %= reg.len;
-                const int i1 = (i0 + 1) % reg.len;
-                const int a = reg.start + i0, b = reg.start + i1;
-                const float g = v.vel * v.env * vol;
-                const float l = (d0[a] + (d0[b] - d0[a]) * fr) * g;
-                const float r = (d1[a] + (d1[b] - d1[a]) * fr) * g;
-                if (o1 != nullptr) { o0[i] += l; o1[i] += r; }
-                else o0[i] += 0.5f * (l + r);
+                    const double q = rev ? len - v.pos : v.pos;
+                    int i0 = (int) q;
+                    const float fr = (float) (q - i0);
+                    i0 %= reg.len;
+                    const int i1 = (i0 + 1) % reg.len;
+                    const int a = st + i0, b = st + i1;
+                    const float g = v.vel * v.env * vol;
+                    const float l = (d0[a] + (d0[b] - d0[a]) * fr) * g;
+                    const float r = (d1[a] + (d1[b] - d1[a]) * fr) * g;
+                    if (o1 != nullptr) { o0[i] += l; o1[i] += r; }
+                    else o0[i] += 0.5f * (l + r);
 
-                v.pos += rate;
-                while (v.pos >= len) v.pos -= len;
+                    v.pos += rate;
+                    while (v.pos >= len) v.pos -= len;
+                }
             }
         }
     }
 
+    juce::SmoothedValue<float> startSm;
     juce::AudioFormatManager fm;
     juce::SpinLock sampleLock;
     std::shared_ptr<const Sample> sample, cur;
@@ -303,7 +315,7 @@ public:
         addAndMakeVisible (divBox);
 
         setupKnob (lenKnob, lenLabel, "LOOP LENGTH");
-        setupKnob (startKnob, startLabel, "START");
+        setupKnob (startKnob, startLabel, "POSITION");
         setupKnob (relKnob, relLabel, "RELEASE");
         setupKnob (volKnob, volLabel, "VOLUME");
         lenKnob.setTextValueSuffix (" ms");
@@ -326,6 +338,25 @@ public:
 
     bool isInterestedInFileDrag (const juce::StringArray& f) override { return f.size() > 0; }
     void filesDropped (const juce::StringArray& f, int, int) override { proc.loadSample (juce::File (f[0])); }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (cur != nullptr && overviewRect.contains (e.getPosition()))
+        {
+            dragging = true;
+            if (auto* p = proc.apvts.getParameter ("start")) p->beginChangeGesture();
+            setPositionFromX (e.x);
+        }
+    }
+    void mouseDrag (const juce::MouseEvent& e) override { if (dragging) setPositionFromX (e.x); }
+    void mouseUp (const juce::MouseEvent&) override
+    {
+        if (dragging)
+        {
+            dragging = false;
+            if (auto* p = proc.apvts.getParameter ("start")) p->endChangeGesture();
+        }
+    }
 
     void paint (juce::Graphics& g) override
     {
@@ -366,6 +397,9 @@ public:
             g.fillRect (x0, r1.getY(), w, r1.getHeight());
             g.setColour (accent);
             g.drawRect (x0, r1.getY(), w, r1.getHeight(), 1.0f);
+            g.setColour (juce::Colours::grey);
+            g.setFont (12.0f);
+            g.drawText ("DRAG TO SCAN", overviewRect.reduced (8, 4), juce::Justification::topRight);
         }
 
         // Panel 2: ciclo que se repite
@@ -412,6 +446,12 @@ public:
     }
 
 private:
+    void setPositionFromX (int x)
+    {
+        const float pct = juce::jlimit (0.0f, 100.0f, (float) (x - overviewRect.getX()) * 100.0f / (float) overviewRect.getWidth());
+        if (auto* p = proc.apvts.getParameter ("start")) p->setValueNotifyingHost (p->convertTo0to1 (pct));
+    }
+
     void timerCallback() override
     {
         cur = proc.getSample();
@@ -476,6 +516,7 @@ private:
     Region reg;
     std::vector<float> slicePeaks;
     juce::String info;
+    bool dragging = false;
     std::unique_ptr<juce::FileChooser> chooser;
 
     juce::TextButton loadBtn, revBtn;
