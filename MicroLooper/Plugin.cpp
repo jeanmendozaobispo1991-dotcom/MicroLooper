@@ -186,6 +186,8 @@ public:
             winDepth = get ("wdepth");
             winPeak = juce::jlimit (0.001f, 0.999f, get ("wpeak"));
             winSmooth = get ("wsmooth");
+            invPeak = 1.0f / winPeak;
+            invRest = 1.0f / (1.0f - winPeak);
             decStep = (1.0 - (double) sus) / juce::jmax (1.0, (double) get ("decay") * 0.001 * hostSr);
         }
 
@@ -284,6 +286,8 @@ private:
                 }
                 const int span = juce::jmax (2, (int) std::ceil (wlen * scale));
                 const int st = juce::jlimit (0, juce::jmax (0, total - span), st0);
+                const bool wrapIdx = st + span > total;
+                const double invW = 1.0 / wlen;
 
                 for (int i = c; i < e; ++i)
                 {
@@ -298,14 +302,20 @@ private:
                     const double q = (rev ? wlen - v.pos : v.pos) * scale;
                     int i0 = (int) q;
                     const float fr = (float) (q - i0);
-                    i0 %= span;
-                    const int i1 = (i0 + 1) % span;
-                    const int a = (st + i0) % total, b = (st + i1) % total;
+                    if (i0 >= span) i0 %= span;
+                    int i1 = i0 + 1;
+                    if (i1 >= span) i1 = 0;
+                    int a = st + i0, b = st + i1;
+                    if (wrapIdx) { a %= total; b %= total; }
                     // Forma del loop: ventana de volumen en cada vuelta (sin clics en el punto de union)
-                    const float xw = (float) (v.pos / wlen);
-                    const float tri = xw < winPeak ? xw / winPeak : (1.0f - xw) / (1.0f - winPeak);
-                    const float smo = tri * tri * (3.0f - 2.0f * tri);
-                    const float gw = 1.0f - winDepth * (1.0f - (tri + winSmooth * (smo - tri)));
+                    float gw = 1.0f;
+                    if (winDepth > 0.0001f)
+                    {
+                        const float xw = (float) (v.pos * invW);
+                        const float tri = xw < winPeak ? xw * invPeak : (1.0f - xw) * invRest;
+                        const float smo = tri * tri * (3.0f - 2.0f * tri);
+                        gw = 1.0f - winDepth * (1.0f - (tri + winSmooth * (smo - tri)));
+                    }
                     const float g = v.vel * v.env * vol * gw;
                     const float l = (d0[a] + (d0[b] - d0[a]) * fr) * g;
                     const float r = (d1[a] + (d1[b] - d1[a]) * fr) * g;
@@ -313,7 +323,7 @@ private:
                     else o0[i] += 0.5f * (l + r);
 
                     v.pos += adv;
-                    if (v.pos >= wlen) v.pos = std::fmod (v.pos, wlen);
+                    if (v.pos >= wlen) { v.pos -= wlen; if (v.pos >= wlen) v.pos = std::fmod (v.pos, wlen); }
                 }
             }
         }
@@ -330,7 +340,7 @@ private:
     bool rev = false;
     float vol = 0.7f;
     double relStep = 0.001, atkStep = 0.01, decStep = 0.001, hostSr = 44100.0;
-    float sus = 1.0f, winDepth = 1.0f, winPeak = 0.5f, winSmooth = 0.0f;
+    float sus = 1.0f, winDepth = 1.0f, winPeak = 0.5f, winSmooth = 0.0f, invPeak = 2.0f, invRest = 2.0f;
     int holdSamples = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MicroLooper)
@@ -345,6 +355,7 @@ public:
     explicit MicroLooperEditor (MicroLooper& p) : juce::AudioProcessorEditor (p), proc (p)
     {
         setSize (560, 668);
+        setOpaque (true);
 
         loadBtn.setButtonText ("LOAD SAMPLE");
         loadBtn.setColour (juce::TextButton::buttonColourId, accent);
@@ -488,16 +499,8 @@ public:
         }
         else
         {
-            float peak = 0.001f;
-            for (auto v : proc.overview) peak = juce::jmax (peak, std::abs (v));
-            const float sc = 0.9f * r1.getHeight() * 0.5f / peak, cw = r1.getWidth() / 512.0f;
             g.setColour (juce::Colour (0xff5b6270));
-            for (int b = 0; b < 512 && (size_t) (2 * b + 1) < proc.overview.size(); ++b)
-            {
-                const float x = r1.getX() + (b + 0.5f) * cw;
-                g.drawLine (x, r1.getCentreY() - proc.overview[(size_t) (2 * b + 1)] * sc, x,
-                            r1.getCentreY() - proc.overview[(size_t) (2 * b)] * sc + 1.0f, cw);
-            }
+            g.fillPath (overviewPath);
             const float total = (float) cur->buf.getNumSamples();
             const float x0 = r1.getX() + r1.getWidth() * reg.start / total;
             const float w = juce::jmax (2.0f, r1.getWidth() * reg.len / total);
@@ -516,15 +519,10 @@ public:
         g.fillRoundedRectangle (r2, 8.0f);
         g.setColour (juce::Colour (0xff2e3442));
         g.drawLine (r2.getX(), r2.getCentreY(), r2.getRight(), r2.getCentreY());
-        float peak = 0.0001f;
-        for (auto v : slicePeaks) peak = juce::jmax (peak, std::abs (v));
-        const float sc = 0.9f * r2.getHeight() * 0.5f / peak, cw = r2.getWidth() / 256.0f;
-        g.setColour (accent);
-        for (int b = 0; b < 256 && cur != nullptr; ++b)
+        if (cur != nullptr)
         {
-            const float x = r2.getX() + (b + 0.5f) * cw;
-            g.drawLine (x, r2.getCentreY() - slicePeaks[(size_t) (2 * b + 1)] * sc, x,
-                        r2.getCentreY() - slicePeaks[(size_t) (2 * b)] * sc + 1.0f, cw);
+            g.setColour (accent);
+            g.fillPath (slicePath);
         }
         g.setColour (juce::Colours::grey);
         g.setFont (13.0f);
@@ -646,45 +644,104 @@ private:
         if (auto* p = proc.apvts.getParameter ("start")) p->setValueNotifyingHost (p->convertTo0to1 (pct));
     }
 
+    void rebuildOverview()
+    {
+        overviewPath.clear();
+        const auto& ov = proc.overview;
+        if (ov.size() < 1024) return;
+        float peak = 0.001f;
+        for (auto v : ov) peak = juce::jmax (peak, std::abs (v));
+        const auto r = overviewRect.toFloat();
+        const float sc = 0.9f * r.getHeight() * 0.5f / peak, cw = r.getWidth() / 512.0f;
+        for (int b = 0; b < 512; ++b)
+        {
+            const float x = r.getX() + (b + 0.5f) * cw, y = r.getCentreY() - ov[(size_t) (2 * b + 1)] * sc;
+            if (b == 0) overviewPath.startNewSubPath (x, y); else overviewPath.lineTo (x, y);
+        }
+        for (int b = 511; b >= 0; --b)
+            overviewPath.lineTo (r.getX() + (b + 0.5f) * cw, r.getCentreY() - ov[(size_t) (2 * b)] * sc + 1.0f);
+        overviewPath.closeSubPath();
+    }
+
+    void rebuildSlice (bool rev)
+    {
+        slicePath.clear();
+        if (cur == nullptr) return;
+        const int total = cur->buf.getNumSamples();
+        const float* d = cur->buf.getReadPointer (0);
+        std::array<float, 512> pk {};
+        float peak = 0.0001f;
+        for (int b = 0; b < 256; ++b)
+        {
+            const int bb = rev ? 255 - b : b;
+            const int a = reg.start + (int) ((long long) reg.len * bb / 256);
+            const int z = juce::jmax (a + 1, reg.start + (int) ((long long) reg.len * (bb + 1) / 256));
+            const int step = juce::jmax (1, (z - a) / 32);
+            float mn = 0.0f, mx = 0.0f;
+            for (int i = a; i < z && i < total; i += step) { mn = juce::jmin (mn, d[i]); mx = juce::jmax (mx, d[i]); }
+            pk[(size_t) (2 * b)] = mn;
+            pk[(size_t) (2 * b + 1)] = mx;
+            peak = juce::jmax (peak, std::abs (mn), std::abs (mx));
+        }
+        const auto r = sliceRect.toFloat();
+        const float sc = 0.9f * r.getHeight() * 0.5f / peak, cw = r.getWidth() / 256.0f;
+        for (int b = 0; b < 256; ++b)
+        {
+            const float x = r.getX() + (b + 0.5f) * cw, y = r.getCentreY() - pk[(size_t) (2 * b + 1)] * sc;
+            if (b == 0) slicePath.startNewSubPath (x, y); else slicePath.lineTo (x, y);
+        }
+        for (int b = 255; b >= 0; --b)
+            slicePath.lineTo (r.getX() + (b + 0.5f) * cw, r.getCentreY() - pk[(size_t) (2 * b)] * sc + 1.0f);
+        slicePath.closeSubPath();
+    }
+
+    // Solo se repinta lo que cambio (antes se repintaba toda la ventana 30 veces por segundo)
     void timerCallback() override
     {
         cur = proc.getSample();
-        slicePeaks.assign (512, 0.0f);
-        info = {};
         const int mode = proc.loopMode();
+        bool fullRepaint = false;
+        if (cur.get() != lastCur)
+        {
+            lastCur = cur.get();
+            rebuildOverview();
+            lastKey = { -1, -1, -1 };
+            fullRepaint = true;
+        }
+
+        juce::String newInfo;
         if (cur != nullptr)
         {
-            const int total = cur->buf.getNumSamples();
-            reg = proc.computeRegion (total, cur->sr, proc.lastBpm.load());
+            reg = proc.computeRegion (cur->buf.getNumSamples(), cur->sr, proc.lastBpm.load());
             const bool rev = proc.get ("reverse") > 0.5f;
-            const float* d = cur->buf.getReadPointer (0);
-            for (int b = 0; b < 256; ++b)
+            const std::array<int, 3> key { reg.start, reg.len, rev ? 1 : 0 };
+            if (key != lastKey)
             {
-                const int bb = rev ? 255 - b : b;
-                const int a = reg.start + (int) ((long long) reg.len * bb / 256);
-                const int z = juce::jmax (a + 1, reg.start + (int) ((long long) reg.len * (bb + 1) / 256));
-                const int step = juce::jmax (1, (z - a) / 32);
-                float mn = 0.0f, mx = 0.0f;
-                for (int i = a; i < z && i < total; i += step) { mn = juce::jmin (mn, d[i]); mx = juce::jmax (mx, d[i]); }
-                slicePeaks[(size_t) (2 * b)] = mn;
-                slicePeaks[(size_t) (2 * b + 1)] = mx;
+                lastKey = key;
+                rebuildSlice (rev);
+                repaint (sliceRect);
+                repaint (overviewRect);
             }
             const double ms = reg.outSecs * 1000.0;
             const juce::String msTxt = juce::String (ms, ms < 10.0 ? 2 : 1) + " ms";
             if (mode == 0)
-                info = msTxt + "   pitch = MIDI note";
+                newInfo = msTxt + "   pitch = MIDI note";
             else if (mode == 1)
             {
                 juce::String d2 = divParam != nullptr ? divParam->getCurrentChoiceName() : juce::String();
                 if (proc.get ("trip") > 0.5f) d2 << "T"; else if (proc.get ("dot") > 0.5f) d2 << ".";
-                info = d2 + "   " + msTxt;
+                newInfo = d2 + "   " + msTxt;
             }
             else
             {
-                info = msTxt;
-                if (ms < 125.0) info << "   " << juce::String (1000.0 / ms, 1) << " Hz   " << noteName (1000.0 / ms);
+                newInfo = msTxt;
+                if (ms < 125.0) newInfo << "   " << juce::String (1000.0 / ms, 1) << " Hz   " << noteName (1000.0 / ms);
             }
         }
+        else
+            slicePath.clear();
+        if (newInfo != info) { info = newInfo; repaint (sliceRect); }
+
         rateKnob.setVisible (mode == 1);
         rateLabel.setVisible (mode == 1);
         lenKnob.setVisible (mode != 1);
@@ -692,7 +749,12 @@ private:
         bpmBtn.setAlpha (mode == 0 ? 0.4f : 1.0f);
         tripBtn.setAlpha (mode == 1 ? 1.0f : 0.4f);
         dotBtn.setAlpha (mode == 1 ? 1.0f : 0.4f);
-        repaint();
+
+        const std::array<float, 5> env { proc.get ("attack"), proc.get ("hold"), proc.get ("decay"), proc.get ("sustain"), proc.get ("release") };
+        if (env != lastEnv) { lastEnv = env; repaint (envRect); }
+        const std::array<float, 3> shp { proc.get ("wdepth"), proc.get ("wpeak"), proc.get ("wsmooth") };
+        if (shp != lastShape) { lastShape = shp; repaint (shapeRect); }
+        if (fullRepaint) repaint();
     }
 
     void setupKnob (juce::Slider& s, juce::Label& l, const juce::String& text)
@@ -723,7 +785,11 @@ private:
     juce::Rectangle<int> overviewRect, sliceRect, envRect, shapeRect;
     std::shared_ptr<const Sample> cur;
     Region reg;
-    std::vector<float> slicePeaks;
+    juce::Path overviewPath, slicePath;
+    const Sample* lastCur = nullptr;
+    std::array<int, 3> lastKey { -1, -1, -1 };
+    std::array<float, 5> lastEnv {};
+    std::array<float, 3> lastShape {};
     juce::String info;
     bool dragging = false, draggingShape = false;
     juce::AudioParameterChoice* divParam = nullptr;
