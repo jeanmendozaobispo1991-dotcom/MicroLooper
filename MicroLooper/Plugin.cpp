@@ -26,9 +26,12 @@ public:
         using namespace juce;
         AudioProcessorValueTreeState::ParameterLayout l;
         l.add (std::make_unique<AudioParameterChoice> (ParameterID { "mode", 1 }, "Loop mode",
-                   StringArray { "Note pitch", "Sync BPM", "Free" }, 0));
+                   StringArray { "Note pitch", "Rate loop" }, 1));
         l.add (std::make_unique<AudioParameterChoice> (ParameterID { "div", 1 }, "Division",
-                   StringArray { "1/2", "1/4", "1/6", "1/8", "1/12", "1/16", "1/24", "1/32", "1/48", "1/64" }, 5));
+                   StringArray { "4/1", "2/1", "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64", "1/128" }, 4));
+        l.add (std::make_unique<AudioParameterBool> (ParameterID { "sync", 1 }, "BPM sync", true));
+        l.add (std::make_unique<AudioParameterBool> (ParameterID { "trip", 1 }, "Triplet", false));
+        l.add (std::make_unique<AudioParameterBool> (ParameterID { "dot", 1 }, "Dotted", false));
         l.add (std::make_unique<AudioParameterFloat> (ParameterID { "length", 1 }, "Loop length (ms)",
                    NormalisableRange<float> (0.05f, 500.0f, 0.01f, 0.3f), 10.0f));
         l.add (std::make_unique<AudioParameterFloat> (ParameterID { "start", 1 }, "Position (%)",
@@ -38,11 +41,6 @@ public:
                    NormalisableRange<float> (5.0f, 2000.0f, 1.0f, 0.4f), 80.0f));
         l.add (std::make_unique<AudioParameterFloat> (ParameterID { "volume", 1 }, "Volume",
                    NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.7f));
-        l.add (std::make_unique<AudioParameterFloat> (ParameterID { "bar", 1 }, "Bar",
-                   NormalisableRange<float> (0.0f, 1.0f, 0.0001f), 0.0f));
-        l.add (std::make_unique<AudioParameterFloat> (ParameterID { "sbpm", 1 }, "Sample BPM (0 = auto)",
-                   NormalisableRange<float> (0.0f, 300.0f, 0.1f), 0.0f));
-        l.add (std::make_unique<AudioParameterBool> (ParameterID { "barsnap", 1 }, "Snap to bars", false));
         l.add (std::make_unique<AudioParameterFloat> (ParameterID { "pitch", 1 }, "Pitch (semitones)",
                    NormalisableRange<float> (-24.0f, 24.0f, 0.01f), 0.0f));
         return l;
@@ -119,43 +117,18 @@ public:
         return sample;
     }
 
-    // Muestras por compas (4 tiempos). Si Sample BPM es 0 se usa el tempo del DAW.
-    double barSamplesFor (double srcSr, double bpm)
-    {
-        const double sb = (double) get ("sbpm");
-        return 4.0 * 60.0 / (sb >= 20.0 ? sb : bpm) * srcSr;
-    }
+    float startPercent (int, double, double) { return get ("start"); }
 
-    // Cuantos compases dura el sample
-    double sampleBarCount (int total, double srcSr, double bpm)
-    {
-        return juce::jmax (1.0, (double) total / barSamplesFor (srcSr, bpm));
-    }
-
-    // BAR recorre TODO el sample (0..1 = primer compas..ultimo). SNAP = saltos de compas entero.
-    float startPercent (int total, double srcSr, double bpm)
-    {
-        const double bs = barSamplesFor (srcSr, bpm);
-        const double nb = sampleBarCount (total, srcSr, bpm);
-        const double b01 = (double) get ("bar");
-        double barPos;
-        if (get ("barsnap") > 0.5f)
-        {
-            const double n = juce::jmax (1.0, std::floor (nb + 0.01));
-            barPos = std::min (std::floor (b01 * n), n - 1.0);
-        }
-        else
-            barPos = b01 * nb;
-        const double pct = (double) get ("start") + barPos * bs * 100.0 / (double) juce::jmax (1, total);
-        return (float) juce::jlimit (0.0, 100.0, pct);
-    }
+    // 0 = Note pitch, 1 = Rate loop con BPM sync, 2 = Rate loop libre (ms)
+    int loopMode() { return get ("mode") < 0.5f ? 0 : (get ("sync") > 0.5f ? 1 : 2); }
 
     Region computeRegion (int total, double srcSr, double bpm)
     {
-        static constexpr int dens[10] = { 2, 4, 6, 8, 12, 16, 24, 32, 48, 64 };
-        const int mode = (int) std::lround (get ("mode"));
+        static constexpr double beats[10] = { 16.0, 8.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125 };
+        const int mode = loopMode();
         const int div = juce::jlimit (0, 9, (int) std::lround (get ("div")));
-        const double secs = mode == 1 ? (4.0 / dens[div]) * 60.0 / bpm : (double) get ("length") * 0.001;
+        const double factor = (get ("trip") > 0.5f ? 2.0 / 3.0 : 1.0) * (get ("dot") > 0.5f ? 1.5 : 1.0);
+        const double secs = mode == 1 ? beats[div] * factor * 60.0 / bpm : (double) get ("length") * 0.001;
         // En Sync/Free el pitch NO cambia la velocidad del loop: solo cuanto sample se lee en cada vuelta
         const double srcSecs = mode == 0 ? secs : secs * std::pow (2.0, (double) get ("pitch") / 12.0);
         Region r;
@@ -187,7 +160,7 @@ public:
         if (cur != nullptr)
         {
             reg = computeRegion (cur->buf.getNumSamples(), cur->sr, lastBpm.load());
-            modeIdx = (int) std::lround (get ("mode"));
+            modeIdx = loopMode();
             rev = get ("reverse") > 0.5f;
             vol = get ("volume");
             startSm.setTargetValue (startPercent (cur->buf.getNumSamples(), cur->sr, lastBpm.load()));
@@ -357,37 +330,31 @@ public:
         };
         addAndMakeVisible (loadBtn);
 
-        revBtn.setButtonText ("REVERSE");
-        revBtn.setClickingTogglesState (true);
-        revBtn.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff262b36));
-        revBtn.setColour (juce::TextButton::buttonOnColourId, accent);
-        revBtn.setColour (juce::TextButton::textColourOffId, juce::Colours::lightgrey);
-        revBtn.setColour (juce::TextButton::textColourOnId, juce::Colours::black);
-        addAndMakeVisible (revBtn);
+        auto styleToggle = [this] (juce::TextButton& b, const juce::String& t)
+        {
+            b.setButtonText (t);
+            b.setClickingTogglesState (true);
+            b.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff262b36));
+            b.setColour (juce::TextButton::buttonOnColourId, accent);
+            b.setColour (juce::TextButton::textColourOffId, juce::Colours::lightgrey);
+            b.setColour (juce::TextButton::textColourOnId, juce::Colours::black);
+            addAndMakeVisible (b);
+        };
+        styleToggle (bpmBtn, "BPM");
+        styleToggle (tripBtn, "TRIP");
+        styleToggle (dotBtn, "DOT");
+        styleToggle (revBtn, "REVERSE");
+        // TRIP y DOT no pueden estar activos a la vez
+        tripBtn.onClick = [this] { if (tripBtn.getToggleState()) dotBtn.setToggleState (false, juce::sendNotification); };
+        dotBtn.onClick  = [this] { if (dotBtn.getToggleState()) tripBtn.setToggleState (false, juce::sendNotification); };
 
         if (auto* c = dynamic_cast<juce::AudioParameterChoice*> (proc.apvts.getParameter ("mode")))
             modeBox.addItemList (c->choices, 1);
-        if (auto* c = dynamic_cast<juce::AudioParameterChoice*> (proc.apvts.getParameter ("div")))
-            divBox.addItemList (c->choices, 1);
-        sbpmSlider.setSliderStyle (juce::Slider::LinearBar);
-        sbpmSlider.setTextBoxStyle (juce::Slider::TextBoxLeft, false, 100, 20);
-        sbpmSlider.setColour (juce::Slider::trackColourId, accent.withAlpha (0.5f));
-        sbpmSlider.setColour (juce::Slider::backgroundColourId, juce::Colour (0xff262b36));
-        sbpmSlider.setColour (juce::Slider::textBoxTextColourId, juce::Colours::white);
-        addAndMakeVisible (sbpmSlider);
-        snapBtn.setButtonText ("SNAP BARS");
-        snapBtn.setClickingTogglesState (true);
-        snapBtn.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff262b36));
-        snapBtn.setColour (juce::TextButton::buttonOnColourId, accent);
-        snapBtn.setColour (juce::TextButton::textColourOffId, juce::Colours::lightgrey);
-        snapBtn.setColour (juce::TextButton::textColourOnId, juce::Colours::black);
-        addAndMakeVisible (snapBtn);
+        divParam = dynamic_cast<juce::AudioParameterChoice*> (proc.apvts.getParameter ("div"));
         addAndMakeVisible (modeBox);
-        addAndMakeVisible (divBox);
 
+        setupKnob (rateKnob, rateLabel, "RATE");
         setupKnob (lenKnob, lenLabel, "LENGTH");
-        setupKnob (barKnob, barLabel, "BAR");
-        barKnob.setTextValueSuffix (" bar");
         setupKnob (startKnob, startLabel, "POSITION");
         setupKnob (pitchKnob, pitchLabel, "PITCH");
         setupKnob (relKnob, relLabel, "RELEASE");
@@ -399,33 +366,16 @@ public:
 
         using A = juce::AudioProcessorValueTreeState;
         revAtt   = std::make_unique<A::ButtonAttachment> (proc.apvts, "reverse", revBtn);
+        bpmAtt   = std::make_unique<A::ButtonAttachment> (proc.apvts, "sync", bpmBtn);
+        tripAtt  = std::make_unique<A::ButtonAttachment> (proc.apvts, "trip", tripBtn);
+        dotAtt   = std::make_unique<A::ButtonAttachment> (proc.apvts, "dot", dotBtn);
         modeAtt  = std::make_unique<A::ComboBoxAttachment> (proc.apvts, "mode", modeBox);
-        divAtt   = std::make_unique<A::ComboBoxAttachment> (proc.apvts, "div", divBox);
+        rateAtt  = std::make_unique<A::SliderAttachment> (proc.apvts, "div", rateKnob);
         lenAtt   = std::make_unique<A::SliderAttachment> (proc.apvts, "length", lenKnob);
         startAtt = std::make_unique<A::SliderAttachment> (proc.apvts, "start", startKnob);
         relAtt   = std::make_unique<A::SliderAttachment> (proc.apvts, "release", relKnob);
         volAtt   = std::make_unique<A::SliderAttachment> (proc.apvts, "volume", volKnob);
         pitchAtt = std::make_unique<A::SliderAttachment> (proc.apvts, "pitch", pitchKnob);
-        barAtt   = std::make_unique<A::SliderAttachment> (proc.apvts, "bar", barKnob);
-        snapAtt  = std::make_unique<A::ButtonAttachment> (proc.apvts, "barsnap", snapBtn);
-        sbpmAtt  = std::make_unique<A::SliderAttachment> (proc.apvts, "sbpm", sbpmSlider);
-
-        sbpmSlider.textFromValueFunction = [] (double v) -> juce::String
-        {
-            return v >= 20.0 ? "BPM " + juce::String (v, 1) : juce::String ("BPM: AUTO");
-        };
-        barKnob.setTextBoxIsEditable (false);
-        barKnob.textFromValueFunction = [this] (double v) -> juce::String
-        {
-            if (cur == nullptr) return juce::String ("-");
-            const double nb = proc.sampleBarCount (cur->buf.getNumSamples(), cur->sr, proc.lastBpm.load());
-            if (proc.get ("barsnap") > 0.5f)
-            {
-                const double n = juce::jmax (1.0, std::floor (nb + 0.01));
-                return "Bar " + juce::String ((int) std::min (std::floor (v * n), n - 1.0) + 1) + "/" + juce::String ((int) n);
-            }
-            return juce::String (v * nb + 1.0, 2) + "/" + juce::String (nb, 1);
-        };
 
         startTimerHz (30);
     }
@@ -486,16 +436,6 @@ public:
                 g.drawLine (x, r1.getCentreY() - proc.overview[(size_t) (2 * b + 1)] * sc, x,
                             r1.getCentreY() - proc.overview[(size_t) (2 * b)] * sc + 1.0f, cw);
             }
-            {   // lineas de compas
-                const double bs = proc.barSamplesFor (cur->sr, proc.lastBpm.load());
-                const double tot = (double) cur->buf.getNumSamples();
-                if (bs > 1.0 && tot / bs <= 64.0)
-                {
-                    g.setColour (juce::Colours::white.withAlpha (0.18f));
-                    for (double k = 0.0; k * bs < tot; k += 1.0)
-                        g.drawVerticalLine ((int) (r1.getX() + r1.getWidth() * (float) (k * bs / tot)), r1.getY(), r1.getBottom());
-                }
-            }
             const float total = (float) cur->buf.getNumSamples();
             const float x0 = r1.getX() + r1.getWidth() * reg.start / total;
             const float w = juce::jmax (2.0f, r1.getWidth() * reg.len / total);
@@ -537,20 +477,22 @@ public:
         loadBtn.setBounds (400, 10, 140, 28);
         overviewRect = { 20, 60, 520, 70 };
         sliceRect = { 20, 138, 520, 110 };
-        modeBox.setBounds (20, 262, 130, 30);
-        divBox.setBounds (160, 262, 130, 30);
-        revBtn.setBounds (300, 262, 100, 30);
-        snapBtn.setBounds (410, 262, 130, 30);
-        sbpmSlider.setBounds (250, 8, 140, 24);
+        modeBox.setBounds (20, 262, 120, 30);
+        bpmBtn.setBounds (148, 262, 62, 30);
+        tripBtn.setBounds (214, 262, 58, 30);
+        dotBtn.setBounds (276, 262, 52, 30);
+        revBtn.setBounds (336, 262, 110, 30);
 
-        juce::Slider* k[6] = { &lenKnob, &barKnob, &startKnob, &pitchKnob, &relKnob, &volKnob };
-        juce::Label* l[6] = { &lenLabel, &barLabel, &startLabel, &pitchLabel, &relLabel, &volLabel };
-        for (int i = 0; i < 6; ++i)
+        const int xs[5] = { 20, 124, 228, 332, 436 };
+        juce::Slider* k[5] = { &rateKnob, &startKnob, &pitchKnob, &relKnob, &volKnob };
+        juce::Label* l[5] = { &rateLabel, &startLabel, &pitchLabel, &relLabel, &volLabel };
+        for (int i = 0; i < 5; ++i)
         {
-            const int x = 20 + i * 87;
-            l[i]->setBounds (x, 306, 84, 16);
-            k[i]->setBounds (x, 322, 84, 92);
+            l[i]->setBounds (xs[i], 306, 104, 16);
+            k[i]->setBounds (xs[i], 322, 104, 92);
         }
+        lenLabel.setBounds (xs[0], 306, 104, 16);   // LENGTH ocupa el lugar de RATE
+        lenKnob.setBounds (xs[0], 322, 104, 92);
     }
 
 private:
@@ -565,7 +507,7 @@ private:
         cur = proc.getSample();
         slicePeaks.assign (512, 0.0f);
         info = {};
-        const int mode = (int) std::lround (proc.get ("mode"));
+        const int mode = proc.loopMode();
         if (cur != nullptr)
         {
             const int total = cur->buf.getNumSamples();
@@ -584,16 +526,28 @@ private:
                 slicePeaks[(size_t) (2 * b + 1)] = mx;
             }
             const double ms = reg.outSecs * 1000.0;
-            info = juce::String (ms, ms < 10.0 ? 2 : 1) + " ms";
-            if (mode == 0) info << "   pitch = MIDI note";
-            else if (ms < 125.0) info << "   " << juce::String (1000.0 / ms, 1) << " Hz   " << noteName (1000.0 / ms);
+            const juce::String msTxt = juce::String (ms, ms < 10.0 ? 2 : 1) + " ms";
+            if (mode == 0)
+                info = msTxt + "   pitch = MIDI note";
+            else if (mode == 1)
+            {
+                juce::String d2 = divParam != nullptr ? divParam->getCurrentChoiceName() : juce::String();
+                if (proc.get ("trip") > 0.5f) d2 << "T"; else if (proc.get ("dot") > 0.5f) d2 << ".";
+                info = d2 + "   " + msTxt;
+            }
+            else
+            {
+                info = msTxt;
+                if (ms < 125.0) info << "   " << juce::String (1000.0 / ms, 1) << " Hz   " << noteName (1000.0 / ms);
+            }
         }
-        divBox.setEnabled (mode == 1);
-        divBox.setAlpha (mode == 1 ? 1.0f : 0.4f);
-        lenKnob.setEnabled (mode != 1);
-        lenKnob.setAlpha (mode != 1 ? 1.0f : 0.4f);
-        barKnob.updateText();
-        sbpmSlider.updateText();
+        rateKnob.setVisible (mode == 1);
+        rateLabel.setVisible (mode == 1);
+        lenKnob.setVisible (mode != 1);
+        lenLabel.setVisible (mode != 1);
+        bpmBtn.setAlpha (mode == 0 ? 0.4f : 1.0f);
+        tripBtn.setAlpha (mode == 1 ? 1.0f : 0.4f);
+        dotBtn.setAlpha (mode == 1 ? 1.0f : 0.4f);
         repaint();
     }
 
@@ -627,18 +581,17 @@ private:
     std::vector<float> slicePeaks;
     juce::String info;
     bool dragging = false;
+    juce::AudioParameterChoice* divParam = nullptr;
     std::unique_ptr<juce::FileChooser> chooser;
 
-    juce::TextButton loadBtn, revBtn;
-    juce::ComboBox modeBox, divBox;
-    juce::TextButton snapBtn;
-    juce::Slider sbpmSlider;
-    juce::Slider lenKnob, barKnob, startKnob, pitchKnob, relKnob, volKnob;
-    juce::Label lenLabel, barLabel, startLabel, pitchLabel, relLabel, volLabel;
+    juce::TextButton loadBtn, revBtn, bpmBtn, tripBtn, dotBtn;
+    juce::ComboBox modeBox;
+    juce::Slider rateKnob, lenKnob, startKnob, pitchKnob, relKnob, volKnob;
+    juce::Label rateLabel, lenLabel, startLabel, pitchLabel, relLabel, volLabel;
 
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> revAtt, snapAtt;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> modeAtt, divAtt;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> sbpmAtt, barAtt, lenAtt, startAtt, pitchAtt, relAtt, volAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> revAtt, bpmAtt, tripAtt, dotAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> modeAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> rateAtt, lenAtt, startAtt, pitchAtt, relAtt, volAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MicroLooperEditor)
 };
