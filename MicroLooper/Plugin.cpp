@@ -43,6 +43,20 @@ public:
                    NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.7f));
         l.add (std::make_unique<AudioParameterFloat> (ParameterID { "pitch", 1 }, "Pitch (semitones)",
                    NormalisableRange<float> (-24.0f, 24.0f, 0.01f), 0.0f));
+        l.add (std::make_unique<AudioParameterFloat> (ParameterID { "attack", 1 }, "Attack (ms)",
+                   NormalisableRange<float> (0.5f, 2000.0f, 0.1f, 0.4f), 2.0f));
+        l.add (std::make_unique<AudioParameterFloat> (ParameterID { "hold", 1 }, "Hold (ms)",
+                   NormalisableRange<float> (0.0f, 2000.0f, 0.1f, 0.4f), 0.0f));
+        l.add (std::make_unique<AudioParameterFloat> (ParameterID { "decay", 1 }, "Decay (ms)",
+                   NormalisableRange<float> (1.0f, 5000.0f, 0.1f, 0.4f), 300.0f));
+        l.add (std::make_unique<AudioParameterFloat> (ParameterID { "sustain", 1 }, "Sustain",
+                   NormalisableRange<float> (0.0f, 1.0f, 0.001f), 1.0f));
+        l.add (std::make_unique<AudioParameterFloat> (ParameterID { "wdepth", 1 }, "Loop shape depth",
+                   NormalisableRange<float> (0.0f, 1.0f, 0.001f), 1.0f));
+        l.add (std::make_unique<AudioParameterFloat> (ParameterID { "wpeak", 1 }, "Loop shape peak",
+                   NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.5f));
+        l.add (std::make_unique<AudioParameterFloat> (ParameterID { "wsmooth", 1 }, "Loop shape smooth",
+                   NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.0f));
         return l;
     }
 
@@ -166,7 +180,13 @@ public:
             startSm.setTargetValue (startPercent (cur->buf.getNumSamples(), cur->sr, lastBpm.load()));
             pitchSm.setTargetValue (get ("pitch"));
             relStep = 1.0 / juce::jmax (1.0, (double) get ("release") * 0.001 * hostSr);
-            atkStep = 1.0 / (0.002 * hostSr);
+            atkStep = 1.0 / juce::jmax (1.0, (double) get ("attack") * 0.001 * hostSr);
+            holdSamples = (int) std::lround ((double) get ("hold") * 0.001 * hostSr);
+            sus = get ("sustain");
+            winDepth = get ("wdepth");
+            winPeak = juce::jlimit (0.001f, 0.999f, get ("wpeak"));
+            winSmooth = get ("wsmooth");
+            decStep = (1.0 - (double) sus) / juce::jmax (1.0, (double) get ("decay") * 0.001 * hostSr);
         }
 
         const int n = buf.getNumSamples();
@@ -206,7 +226,7 @@ public:
     std::atomic<double> lastBpm { 120.0 };
 
 private:
-    struct Voice { bool active = false, released = false; int note = 0; float vel = 0, env = 0; double pos = 0; juce::uint32 age = 0; };
+    struct Voice { bool active = false, released = false; int note = 0; float vel = 0, env = 0; double pos = 0; juce::uint32 age = 0; int stage = 0, holdCnt = 0; };
 
     void handleMidi (const juce::MidiMessage& m)
     {
@@ -267,8 +287,13 @@ private:
 
                 for (int i = c; i < e; ++i)
                 {
-                    if (v.released) { v.env -= (float) relStep; if (v.env <= 0.0f) { v.active = false; break; } }
-                    else if (v.env < 1.0f) v.env = juce::jmin (1.0f, v.env + (float) atkStep);
+                    // Envolvente: Attack > Hold > Decay > Sustain > Release
+                    if (v.released && v.stage != 4) v.stage = 4;
+                    if (v.stage == 0)      { v.env += (float) atkStep; if (v.env >= 1.0f) { v.env = 1.0f; v.holdCnt = 0; v.stage = holdSamples > 0 ? 1 : 2; } }
+                    else if (v.stage == 1) { if (++v.holdCnt >= holdSamples) v.stage = 2; }
+                    else if (v.stage == 2) { v.env -= (float) decStep; if (v.env <= sus) { v.env = sus; v.stage = 3; } }
+                    else if (v.stage == 3) { v.env = sus; }
+                    else { v.env -= (float) relStep; if (v.env <= 0.0f) { v.active = false; break; } }
 
                     const double q = (rev ? wlen - v.pos : v.pos) * scale;
                     int i0 = (int) q;
@@ -276,7 +301,12 @@ private:
                     i0 %= span;
                     const int i1 = (i0 + 1) % span;
                     const int a = (st + i0) % total, b = (st + i1) % total;
-                    const float g = v.vel * v.env * vol;
+                    // Forma del loop: ventana de volumen en cada vuelta (sin clics en el punto de union)
+                    const float xw = (float) (v.pos / wlen);
+                    const float tri = xw < winPeak ? xw / winPeak : (1.0f - xw) / (1.0f - winPeak);
+                    const float smo = tri * tri * (3.0f - 2.0f * tri);
+                    const float gw = 1.0f - winDepth * (1.0f - (tri + winSmooth * (smo - tri)));
+                    const float g = v.vel * v.env * vol * gw;
                     const float l = (d0[a] + (d0[b] - d0[a]) * fr) * g;
                     const float r = (d1[a] + (d1[b] - d1[a]) * fr) * g;
                     if (o1 != nullptr) { o0[i] += l; o1[i] += r; }
@@ -299,7 +329,9 @@ private:
     int modeIdx = 0;
     bool rev = false;
     float vol = 0.7f;
-    double relStep = 0.001, atkStep = 0.01, hostSr = 44100.0;
+    double relStep = 0.001, atkStep = 0.01, decStep = 0.001, hostSr = 44100.0;
+    float sus = 1.0f, winDepth = 1.0f, winPeak = 0.5f, winSmooth = 0.0f;
+    int holdSamples = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MicroLooper)
 };
@@ -312,7 +344,7 @@ class MicroLooperEditor final : public juce::AudioProcessorEditor,
 public:
     explicit MicroLooperEditor (MicroLooper& p) : juce::AudioProcessorEditor (p), proc (p)
     {
-        setSize (560, 424);
+        setSize (560, 668);
 
         loadBtn.setButtonText ("LOAD SAMPLE");
         loadBtn.setColour (juce::TextButton::buttonColourId, accent);
@@ -357,6 +389,15 @@ public:
         setupKnob (lenKnob, lenLabel, "LENGTH");
         setupKnob (startKnob, startLabel, "POSITION");
         setupKnob (pitchKnob, pitchLabel, "PITCH");
+        setupKnob (depthKnob, depthLabel, "DEPTH");
+        setupKnob (smoothKnob, smoothLabel, "SMOOTH");
+        setupKnob (atkKnob, atkLabel, "ATTACK");
+        setupKnob (holdKnob, holdLabel, "HOLD");
+        setupKnob (decKnob, decLabel, "DECAY");
+        setupKnob (susKnob, susLabel, "SUSTAIN");
+        atkKnob.setTextValueSuffix (" ms");
+        holdKnob.setTextValueSuffix (" ms");
+        decKnob.setTextValueSuffix (" ms");
         setupKnob (relKnob, relLabel, "RELEASE");
         setupKnob (volKnob, volLabel, "VOLUME");
         lenKnob.setTextValueSuffix (" ms");
@@ -376,6 +417,12 @@ public:
         relAtt   = std::make_unique<A::SliderAttachment> (proc.apvts, "release", relKnob);
         volAtt   = std::make_unique<A::SliderAttachment> (proc.apvts, "volume", volKnob);
         pitchAtt = std::make_unique<A::SliderAttachment> (proc.apvts, "pitch", pitchKnob);
+        depthAtt = std::make_unique<A::SliderAttachment> (proc.apvts, "wdepth", depthKnob);
+        smoothAtt = std::make_unique<A::SliderAttachment> (proc.apvts, "wsmooth", smoothKnob);
+        atkAtt   = std::make_unique<A::SliderAttachment> (proc.apvts, "attack", atkKnob);
+        holdAtt  = std::make_unique<A::SliderAttachment> (proc.apvts, "hold", holdKnob);
+        decAtt   = std::make_unique<A::SliderAttachment> (proc.apvts, "decay", decKnob);
+        susAtt   = std::make_unique<A::SliderAttachment> (proc.apvts, "sustain", susKnob);
 
         startTimerHz (30);
     }
@@ -393,14 +440,29 @@ public:
             if (auto* p = proc.apvts.getParameter ("start")) p->beginChangeGesture();
             setPositionFromX (e.x);
         }
+        else if (shapeRect.contains (e.getPosition()))
+        {
+            draggingShape = true;
+            if (auto* p = proc.apvts.getParameter ("wpeak")) p->beginChangeGesture();
+            setPeakFromX (e.x);
+        }
     }
-    void mouseDrag (const juce::MouseEvent& e) override { if (dragging) setPositionFromX (e.x); }
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        if (dragging) setPositionFromX (e.x);
+        else if (draggingShape) setPeakFromX (e.x);
+    }
     void mouseUp (const juce::MouseEvent&) override
     {
         if (dragging)
         {
             dragging = false;
             if (auto* p = proc.apvts.getParameter ("start")) p->endChangeGesture();
+        }
+        if (draggingShape)
+        {
+            draggingShape = false;
+            if (auto* p = proc.apvts.getParameter ("wpeak")) p->endChangeGesture();
         }
     }
 
@@ -470,6 +532,67 @@ public:
         g.setColour (juce::Colours::white.withAlpha (0.85f));
         g.setFont (14.0f);
         g.drawText (info, sliceRect.reduced (10, 6), juce::Justification::topRight);
+
+        // Forma del loop (como el LFO del Serum): ventana de volumen en cada vuelta del loop
+        {
+            const auto r4 = shapeRect.toFloat();
+            g.setColour (juce::Colour (0xff1c2029));
+            g.fillRoundedRectangle (r4, 8.0f);
+            const float depth = proc.get ("wdepth"), smo = proc.get ("wsmooth");
+            const float peak = juce::jlimit (0.001f, 0.999f, proc.get ("wpeak"));
+            const auto box = r4.reduced (14.0f, 18.0f);
+            juce::Path sp;
+            for (int i = 0; i <= 96; ++i)
+            {
+                const float x = (float) i / 96.0f;
+                const float tri = x < peak ? x / peak : (1.0f - x) / (1.0f - peak);
+                const float sm = tri * tri * (3.0f - 2.0f * tri);
+                const float gw = 1.0f - depth * (1.0f - (tri + smo * (sm - tri)));
+                const float px = box.getX() + box.getWidth() * x, py = box.getBottom() - box.getHeight() * gw;
+                if (i == 0) sp.startNewSubPath (px, py); else sp.lineTo (px, py);
+            }
+            juce::Path fp (sp);
+            fp.lineTo (box.getRight(), box.getBottom());
+            fp.lineTo (box.getX(), box.getBottom());
+            fp.closeSubPath();
+            g.setColour (blue.withAlpha (0.18f));
+            g.fillPath (fp);
+            g.setColour (blue);
+            g.strokePath (sp, juce::PathStrokeType (2.0f));
+            g.setColour (juce::Colours::white);
+            g.fillEllipse (box.getX() + box.getWidth() * peak - 5.0f, box.getY() - 5.0f, 10.0f, 10.0f);
+            g.setColour (juce::Colours::grey);
+            g.setFont (12.0f);
+            g.drawText ("LOOP SHAPE  (drag the point)", shapeRect.reduced (10, 4), juce::Justification::topLeft);
+        }
+
+        // Grafica de la envolvente
+        const auto r3 = envRect.toFloat();
+        g.setColour (juce::Colour (0xff1c2029));
+        g.fillRoundedRectangle (r3, 8.0f);
+        {
+            const double a = proc.get ("attack"), h = proc.get ("hold"), d = proc.get ("decay"), r = proc.get ("release");
+            const float susv = proc.get ("sustain");
+            const double wa = std::pow (a + 1.0, 0.35), wh = std::pow (h + 1.0, 0.35), wd = std::pow (d + 1.0, 0.35);
+            const double ws = 3.0, wr = std::pow (r + 1.0, 0.35);
+            const double tot = wa + wh + wd + ws + wr;
+            const auto box = r3.reduced (8.0f, 10.0f);
+            auto X = [&] (double w) { return box.getX() + box.getWidth() * (float) (w / tot); };
+            const float yb = box.getBottom(), yt = box.getY(), ys = yb - (yb - yt) * susv;
+            juce::Path path;
+            path.startNewSubPath (box.getX(), yb);
+            path.lineTo (X (wa), yt);
+            path.lineTo (X (wa + wh), yt);
+            path.lineTo (X (wa + wh + wd), ys);
+            path.lineTo (X (wa + wh + wd + ws), ys);
+            path.lineTo (X (tot), yb);
+            juce::Path fillPath (path);
+            fillPath.closeSubPath();
+            g.setColour (accent.withAlpha (0.25f));
+            g.fillPath (fillPath);
+            g.setColour (accent);
+            g.strokePath (path, juce::PathStrokeType (2.0f));
+        }
     }
 
     void resized() override
@@ -483,19 +606,40 @@ public:
         dotBtn.setBounds (276, 262, 52, 30);
         revBtn.setBounds (336, 262, 110, 30);
 
+        envRect = { 440, 306, 100, 108 };
+        shapeRect = { 20, 552, 300, 100 };
+        depthLabel.setBounds (332, 552, 104, 16);
+        depthKnob.setBounds (332, 568, 104, 92);
+        smoothLabel.setBounds (436, 552, 104, 16);
+        smoothKnob.setBounds (436, 568, 104, 92);
         const int xs[5] = { 20, 124, 228, 332, 436 };
-        juce::Slider* k[5] = { &rateKnob, &startKnob, &pitchKnob, &relKnob, &volKnob };
-        juce::Label* l[5] = { &rateLabel, &startLabel, &pitchLabel, &relLabel, &volLabel };
-        for (int i = 0; i < 5; ++i)
+        juce::Slider* k1[4] = { &rateKnob, &startKnob, &pitchKnob, &volKnob };
+        juce::Label* l1[4] = { &rateLabel, &startLabel, &pitchLabel, &volLabel };
+        for (int i = 0; i < 4; ++i)
         {
-            l[i]->setBounds (xs[i], 306, 104, 16);
-            k[i]->setBounds (xs[i], 322, 104, 92);
+            l1[i]->setBounds (xs[i], 306, 104, 16);
+            k1[i]->setBounds (xs[i], 322, 104, 92);
         }
         lenLabel.setBounds (xs[0], 306, 104, 16);   // LENGTH ocupa el lugar de RATE
         lenKnob.setBounds (xs[0], 322, 104, 92);
+
+        // fila de la envolvente
+        juce::Slider* k2[5] = { &atkKnob, &holdKnob, &decKnob, &susKnob, &relKnob };
+        juce::Label* l2[5] = { &atkLabel, &holdLabel, &decLabel, &susLabel, &relLabel };
+        for (int i = 0; i < 5; ++i)
+        {
+            l2[i]->setBounds (xs[i], 426, 104, 16);
+            k2[i]->setBounds (xs[i], 442, 104, 92);
+        }
     }
 
 private:
+    void setPeakFromX (int x)
+    {
+        const float v = juce::jlimit (0.02f, 0.98f, (float) (x - shapeRect.getX() - 14) / (float) (shapeRect.getWidth() - 28));
+        if (auto* p = proc.apvts.getParameter ("wpeak")) p->setValueNotifyingHost (p->convertTo0to1 (v));
+    }
+
     void setPositionFromX (int x)
     {
         const float pct = juce::jlimit (0.0f, 100.0f, (float) (x - overviewRect.getX()) * 100.0f / (float) overviewRect.getWidth());
@@ -575,23 +719,24 @@ private:
 
     MicroLooper& proc;
     const juce::Colour accent { 0xffff7a1a };
-    juce::Rectangle<int> overviewRect, sliceRect;
+    const juce::Colour blue { 0xff3aa0ff };
+    juce::Rectangle<int> overviewRect, sliceRect, envRect, shapeRect;
     std::shared_ptr<const Sample> cur;
     Region reg;
     std::vector<float> slicePeaks;
     juce::String info;
-    bool dragging = false;
+    bool dragging = false, draggingShape = false;
     juce::AudioParameterChoice* divParam = nullptr;
     std::unique_ptr<juce::FileChooser> chooser;
 
     juce::TextButton loadBtn, revBtn, bpmBtn, tripBtn, dotBtn;
     juce::ComboBox modeBox;
-    juce::Slider rateKnob, lenKnob, startKnob, pitchKnob, relKnob, volKnob;
-    juce::Label rateLabel, lenLabel, startLabel, pitchLabel, relLabel, volLabel;
+    juce::Slider rateKnob, lenKnob, startKnob, pitchKnob, relKnob, volKnob, atkKnob, holdKnob, decKnob, susKnob, depthKnob, smoothKnob;
+    juce::Label rateLabel, lenLabel, startLabel, pitchLabel, relLabel, volLabel, atkLabel, holdLabel, decLabel, susLabel, depthLabel, smoothLabel;
 
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> revAtt, bpmAtt, tripAtt, dotAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> modeAtt;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> rateAtt, lenAtt, startAtt, pitchAtt, relAtt, volAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> rateAtt, lenAtt, startAtt, pitchAtt, relAtt, volAtt, atkAtt, holdAtt, decAtt, susAtt, depthAtt, smoothAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MicroLooperEditor)
 };
