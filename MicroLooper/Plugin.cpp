@@ -4,11 +4,52 @@
 #include <atomic>
 #include <cmath>
 #include <memory>
+#include <vector>
 
 // Micro Looper (sampler): carga cualquier sample, repite un fragmento (slice) en bucle
 // y lo toca con MIDI. Con slices de pocos ms el bucle se vuelve un tono (sierra).
 
-struct Sample { juce::AudioBuffer<float> buf; double sr = 44100.0; };
+struct Sample
+{
+    juce::AudioBuffer<float> buf; double sr = 44100.0;
+    std::vector<juce::AudioBuffer<float>> mips;   // versiones filtradas a 1/2, 1/4, 1/8... (anti-aliasing al subir el pitch)
+};
+
+// Reduce a la mitad con un filtro pasa-bajos (sinc con ventana Blackman, 31 coeficientes, sin retardo)
+static juce::AudioBuffer<float> halveBuffer (const juce::AudioBuffer<float>& in)
+{
+    static const std::array<float, 31> h = []
+    {
+        std::array<float, 31> c {}; double sum = 0.0;
+        for (int k = 0; k < 31; ++k)
+        {
+            const double x = k - 15, pi = juce::MathConstants<double>::pi;
+            const double sinc = x == 0.0 ? 0.5 : std::sin (0.5 * pi * x) / (pi * x);           // corte en 1/4 de fs
+            const double w = 0.42 - 0.5 * std::cos (2.0 * pi * k / 30.0) + 0.08 * std::cos (4.0 * pi * k / 30.0);
+            c[(size_t) k] = (float) (sinc * w); sum += sinc * w;
+        }
+        for (auto& v : c) v = (float) (v / sum);
+        return c;
+    }();
+    const int n = in.getNumSamples(), m = (n + 1) / 2;
+    juce::AudioBuffer<float> out (in.getNumChannels(), m);
+    for (int ch = 0; ch < in.getNumChannels(); ++ch)
+    {
+        const float* x = in.getReadPointer (ch);
+        float* y = out.getWritePointer (ch);
+        for (int i = 0; i < m; ++i)
+        {
+            float acc = 0.0f;
+            for (int k = 0; k < 31; ++k)
+            {
+                const int j = 2 * i + k - 15;
+                if (j >= 0 && j < n) acc += h[(size_t) k] * x[j];
+            }
+            y[i] = acc;
+        }
+    }
+    return out;
+}
 struct Region { int start = 0, len = 2; double outSecs = 0.01; };
 
 class MicroLooper final : public juce::AudioProcessor
@@ -52,11 +93,16 @@ public:
         l.add (std::make_unique<AudioParameterFloat> (ParameterID { "sustain", 1 }, "Sustain",
                    NormalisableRange<float> (0.0f, 1.0f, 0.001f), 1.0f));
         l.add (std::make_unique<AudioParameterFloat> (ParameterID { "wdepth", 1 }, "Loop shape depth",
-                   NormalisableRange<float> (0.0f, 1.0f, 0.001f), 1.0f));
+                   NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.0f));
         l.add (std::make_unique<AudioParameterFloat> (ParameterID { "wpeak", 1 }, "Loop shape peak",
                    NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.5f));
         l.add (std::make_unique<AudioParameterFloat> (ParameterID { "wsmooth", 1 }, "Loop shape smooth",
                    NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.0f));
+        l.add (std::make_unique<AudioParameterFloat> (ParameterID { "xfade", 1 }, "Loop crossfade (%)",
+                   NormalisableRange<float> (0.0f, 50.0f, 0.1f), 10.0f));
+        l.add (std::make_unique<AudioParameterBool> (ParameterID { "xcurve", 1 }, "Crossfade equal power", false));
+        l.add (std::make_unique<AudioParameterBool> (ParameterID { "snap", 1 }, "Loop snap", true));
+        l.add (std::make_unique<AudioParameterBool> (ParameterID { "pingpong", 1 }, "Ping-pong loop", false));
         return l;
     }
 
@@ -102,6 +148,12 @@ public:
         s->buf.setSize (juce::jmin (2, (int) r->numChannels), len);
         s->buf.clear();
         r->read (&s->buf, 0, len, 0, true, true);
+        for (int l = 0; l < 6; ++l)                        // mipmaps para leer sin aliasing a velocidades altas
+        {
+            const auto& src = l == 0 ? s->buf : s->mips.back();
+            if (src.getNumSamples() < 64) break;
+            s->mips.push_back (halveBuffer (src));
+        }
 
         overview.assign (1024, 0.0f);
         const float* d = s->buf.getReadPointer (0);
@@ -178,6 +230,11 @@ public:
             reg = computeRegion (cur->buf.getNumSamples(), cur->sr, lastBpm.load());
             modeIdx = loopMode();
             rev = get ("reverse") > 0.5f;
+            pingPong = get ("pingpong") > 0.5f;
+            snapOn = get ("snap") > 0.5f;
+            xfEqualPower = get ("xcurve") > 0.5f;
+            xfFrac = juce::jlimit (0.0, 0.5, (double) get ("xfade") * 0.01);
+            ++blockId;
             vol = get ("volume");
             startSm.setTargetValue (startPercent (cur->buf.getNumSamples(), cur->sr, lastBpm.load()));
             pitchSm.setTargetValue (get ("pitch"));
@@ -276,34 +333,69 @@ private:
         }
     }
 
-    // Geometria del loop de una voz: largo, velocidad, zona del sample y fundido de repeticion
-    struct Geo { double wlen = 2.0, adv = 1.0, scale = 1.0, P = 2.0, st = 0.0, X = 0.0, invX = 0.0, invW = 0.5; bool useFade = false, fadePre = true; };
-
-    Geo makeGeo (double wlen, double adv, double scale, double st0, int total, double fadeOut) const
+    // Geometria del loop de una voz: largo, velocidad, zona del sample, direccion, snap y fundido
+    struct Geo
     {
-        Geo g;
-        g.wlen = wlen; g.adv = adv; g.scale = scale;
-        g.P = wlen * scale;                                            // largo real de una vuelta, en muestras del sample
-        g.st = juce::jlimit (0.0, juce::jmax (0.0, (double) total - g.P), st0);
-        g.invW = 1.0 / wlen;
-        // Fundido automatico en el punto de repeticion: dura kLoopFadeMs, pero nunca mas del 25 % de la vuelta
-        g.X = juce::jmin (g.P * 0.25, fadeOut * adv * scale);
-        g.useFade = g.X >= 1.0;
-        g.fadePre = g.st >= g.X + 1.0 || g.st + g.P + g.X + 1.0 > (double) total;
-        g.invX = g.useFade ? 1.0 / g.X : 0.0;
-        return g;
-    }
+        double wlen = 2.0, adv = 1.0, scale = 1.0, P = 2.0, st = 0.0, X = 0.0, invX = 0.0, invW = 0.5, snapOff = 0.0;
+        bool rev = false, pp = false, useFade = false, fadePre = true;
+        int lv0 = 0, lv1 = 0; float lvFrac = 0.0f;                    // nivel de mipmap (anti-aliasing)
+    };
 
     struct Voice { bool active = false, released = false; int note = 0; float vel = 0, env = 0; double pos = 0; juce::uint32 age = 0; int stage = 0, holdCnt = 0;
-                   Geo g, gg; double gpos = 0; float gfade = 0; bool hasGeo = false; };   // gg/gpos/gfade = loop viejo que se esta apagando
+                   Geo g, gg; double gpos = 0; float gfade = 0; bool hasGeo = false;   // gg/gpos/gfade = loop viejo que se esta apagando
+                   double snapOff = 0, snapSt0 = -1.0e9, snapP = -1.0; juce::uint32 snapBlock = 0xffffffffu; };
+
+    // Lectura de una muestra con interpolacion Hermite de 4 puntos (mucho mas limpia que la lineal)
+    static inline float hermite (const float* d, int n, double idx)
+    {
+        const double fl = std::floor (idx);
+        const float f = (float) (idx - fl);
+        int i = (int) ((juce::int64) fl % n); if (i < 0) i += n;
+        const int im = i > 0 ? i - 1 : n - 1, i1 = i + 1 < n ? i + 1 : 0, i2 = i1 + 1 < n ? i1 + 1 : 0;
+        const float xm = d[im], x0 = d[i], x1 = d[i1], x2 = d[i2];
+        const float c1 = 0.5f * (x1 - xm);
+        const float c2 = xm - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
+        const float c3 = 0.5f * (x2 - xm) + 1.5f * (x0 - x1);
+        return ((c3 * f + c2) * f + c1) * f + x0;
+    }
+
+    // SNAP: busca, cerca de la posicion pedida, el inicio donde el final del loop empalma mejor con el
+    // comienzo (formas de onda parecidas). Mantiene el largo, solo mueve el inicio unas pocas muestras.
+    double findSnap (double st0, double P) const
+    {
+        const int total = cur->buf.getNumSamples();
+        const int Pi = (int) std::lround (P);
+        if (Pi < 16 || Pi >= total) return 0.0;
+        const int W = (int) juce::jmin (P * 0.25, 0.005 * cur->sr);
+        if (W < 2) return 0.0;
+        const int L = juce::jlimit (4, 48, Pi / 8);
+        const float* a = cur->buf.getReadPointer (0);
+        const float* b = cur->buf.getReadPointer (cur->buf.getNumChannels() > 1 ? 1 : 0);
+        const int s0 = (int) std::lround (juce::jlimit (0.0, juce::jmax (0.0, (double) total - P), st0));
+        auto cost = [&] (int s) -> double
+        {
+            if (s - L < 0 || s + Pi + L > total) return 1.0e30;
+            double c = 0.0;
+            for (int k = -L; k < L; ++k)
+            {
+                const float dx = (a[s + Pi + k] + b[s + Pi + k]) - (a[s + k] + b[s + k]);
+                c += (double) dx * dx;
+            }
+            return c * (1.0 + 0.5 * std::abs (s - s0) / (double) W);   // preferir lo mas cercano
+        };
+        const int step = juce::jmax (1, (2 * W) / 96);
+        int best = s0; double bc = cost (s0);
+        for (int s = s0 - W; s <= s0 + W; s += step) { const double c = cost (s); if (c < bc) { bc = c; best = s; } }
+        for (int s = best - step; s <= best + step; ++s)  { const double c = cost (s); if (c < bc) { bc = c; best = s; } }
+        if (bc >= 1.0e29) return 0.0;
+        return (double) best - st0;
+    }
 
     void render (juce::AudioBuffer<float>& buf, int from, int to)
     {
         if (to <= from) return;
         if (cur == nullptr) { for (auto& v : voices) v.active = false; return; }
 
-        const float* d0 = cur->buf.getReadPointer (0);
-        const float* d1 = cur->buf.getReadPointer (cur->buf.getNumChannels() > 1 ? 1 : 0);
         float* o0 = buf.getWritePointer (0);
         float* o1 = buf.getNumChannels() > 1 ? buf.getWritePointer (1) : nullptr;
         const int total = cur->buf.getNumSamples();
@@ -311,29 +403,74 @@ private:
         const double noteLen = juce::jlimit (2.0, juce::jmax (2.0, (double) total), reg.outSecs * cur->sr);  // modo Note
         const double fadeOut = kLoopFadeMs * 0.001 * hostSr;
         const float changeStep = (float) (1.0 / juce::jmax (1.0, kChangeFadeMs * 0.001 * hostSr));
+        const int maxLv = (int) cur->mips.size();
 
-        // Lee el sample en una posicion fraccional (interpolacion lineal, con vuelta al inicio del archivo)
-        auto tap = [&] (double idx, float& L, float& R)
+        // Punteros por nivel de mipmap (0 = sample original; 1.. = versiones filtradas a la mitad)
+        const float* lvL[8]; const float* lvR[8]; int lvN[8];
+        lvL[0] = cur->buf.getReadPointer (0);
+        lvR[0] = cur->buf.getReadPointer (cur->buf.getNumChannels() > 1 ? 1 : 0);
+        lvN[0] = total;
+        for (int l = 1; l <= maxLv; ++l)
         {
-            const double fl = std::floor (idx);
-            const float fr = (float) (idx - fl);
-            int a = (int) ((juce::int64) fl % total);
-            if (a < 0) a += total;
-            const int b = a + 1 < total ? a + 1 : 0;
-            L = d0[a] + (d0[b] - d0[a]) * fr;
-            R = d1[a] + (d1[b] - d1[a]) * fr;
+            const auto& m = cur->mips[(size_t) (l - 1)];
+            lvL[l] = m.getReadPointer (0);
+            lvR[l] = m.getReadPointer (m.getNumChannels() > 1 ? 1 : 0);
+            lvN[l] = m.getNumSamples();
+        }
+
+        auto tapLv = [&] (int l, double idx, float& L, float& R)
+        {
+            const double li = idx / (double) (1 << l);
+            L = hermite (lvL[l], lvN[l], li);
+            R = hermite (lvR[l], lvN[l], li);
+        };
+        // Lectura anti-aliasing: al leer rapido (pitch alto) se usa la version filtrada del sample
+        auto tap = [&] (const Geo& g, double idx, float& L, float& R)
+        {
+            tapLv (g.lv0, idx, L, R);
+            if (g.lvFrac > 0.001f && g.lv1 != g.lv0)
+            {
+                float l2, r2;
+                tapLv (g.lv1, idx, l2, r2);
+                L += (l2 - L) * g.lvFrac;
+                R += (r2 - R) * g.lvFrac;
+            }
+        };
+
+        // Completa los valores derivados de una geometria
+        auto finishGeo = [&] (Geo& g, double st0)
+        {
+            g.P = g.wlen * g.scale;                                        // largo real de una vuelta, en muestras del sample
+            g.st = juce::jlimit (0.0, juce::jmax (0.0, (double) total - g.P), st0 + g.snapOff);
+            g.invW = 1.0 / g.wlen;
+            // Fundido en la repeticion: el mayor entre X-FADE (% de la vuelta) y el automatico de kLoopFadeMs
+            // (este ultimo nunca pasa del 25 % de la vuelta). En ping-pong no hace falta: no hay salto.
+            const double autoX = juce::jmin (g.P * 0.25, fadeOut * g.adv * g.scale);
+            g.X = g.pp ? 0.0 : juce::jmin (g.P * 0.5, juce::jmax (autoX, g.P * xfFrac));
+            g.useFade = g.X >= 1.0;
+            g.fadePre = g.st >= g.X + 1.0 || g.st + g.P + g.X + 1.0 > (double) total;
+            g.invX = g.useFade ? 1.0 / g.X : 0.0;
+            const double speed = juce::jmax (1.0, g.adv * g.scale);       // muestras del sample por muestra de salida
+            const double lev = juce::jlimit (0.0, (double) maxLv, std::log2 (speed));
+            g.lv0 = (int) lev;
+            g.lv1 = juce::jmin (g.lv0 + 1, maxLv);
+            g.lvFrac = (float) (lev - g.lv0);
         };
 
         // Lee una muestra del loop con la geometria g y avanza la posicion p
         auto readLoop = [&] (const Geo& g, double& p, float& L, float& R, double stRaw)
         {
-            const double st = juce::jlimit (0.0, juce::jmax (0.0, (double) total - g.P), stRaw);
-            if (p >= g.wlen) p = std::fmod (p, g.wlen);
-            double q = (rev ? g.wlen - p : p) * g.scale;
-            if (q >= g.P) q -= g.P;
+            const double period = g.pp ? 2.0 * g.wlen : g.wlen;
+            if (p >= period) p = std::fmod (p, period);
+            double fp = p;                                                 // posicion dentro de una pasada
+            if (g.pp && fp > g.wlen) fp = 2.0 * g.wlen - fp;               // ping-pong: vuelta hacia atras
+            double q = (g.rev ? g.wlen - fp : fp) * g.scale;
+            if (g.pp) q = juce::jmin (q, g.P);
+            else if (q >= g.P) q -= g.P;
             if (q < 0.0) q = 0.0;
 
-            tap (st + q, L, R);
+            const double st = juce::jlimit (0.0, juce::jmax (0.0, (double) total - g.P), stRaw + g.snapOff);
+            tap (g, st + q, L, R);
             // Antes de volver al inicio, la salida se funde con el audio que esta justo ANTES del inicio
             // (o, si no hay espacio, con el que sigue DESPUES del final): el final empalma con el comienzo.
             if (g.useFade)
@@ -343,24 +480,34 @@ private:
                 else           { if (q < g.X)       { t = 1.0 - q * g.invX;                              other = st + q + g.P; } }
                 if (t >= 0.0)
                 {
-                    const float w = (float) (t * t * (3.0 - 2.0 * t));
                     float ol, orr;
-                    tap (other, ol, orr);
-                    L += (ol - L) * w;
-                    R += (orr - R) * w;
+                    tap (g, other, ol, orr);
+                    if (xfEqualPower)
+                    {   // potencia constante: mejor cuando las dos partes son muy distintas
+                        const float a = (float) (t * juce::MathConstants<double>::halfPi);
+                        const float wo = std::sin (a), wb = std::cos (a);
+                        L = L * wb + ol * wo;
+                        R = R * wb + orr * wo;
+                    }
+                    else
+                    {   // curva suave (S): mejor cuando las partes se parecen (con SNAP activo)
+                        const float w = (float) (t * t * (3.0 - 2.0 * t));
+                        L += (ol - L) * w;
+                        R += (orr - R) * w;
+                    }
                 }
             }
-            // Forma del loop: ventana de volumen en cada vuelta
+            // Forma del loop: ventana de volumen en cada vuelta (opcional, DEPTH)
             if (winDepth > 0.0001f)
             {
-                const float xw = juce::jlimit (0.0f, 1.0f, (float) (p * g.invW));
+                const float xw = juce::jlimit (0.0f, 1.0f, (float) (fp * g.invW));
                 const float tri = juce::jlimit (0.0f, 1.0f, xw < winPeak ? xw * invPeak : (1.0f - xw) * invRest);
                 const float smo = tri * tri * (3.0f - 2.0f * tri);
                 const float gw = 1.0f - winDepth * (1.0f - (tri + winSmooth * (smo - tri)));
                 L *= gw; R *= gw;
             }
             p += g.adv;
-            if (p >= g.wlen) { p -= g.wlen; if (p >= g.wlen) p = std::fmod (p, g.wlen); }
+            if (p >= period) { p -= period; if (p >= period) p = std::fmod (p, period); }
         };
 
         for (int c = from; c < to; c += 32)
@@ -376,33 +523,51 @@ private:
             {
                 if (! v.active) continue;
 
-                // wlen = duracion de una vuelta, adv = avance por muestra, scale = muestras de sample por unidad
-                double wlen, scale, hz = 0.0;
+                Geo tgt;
+                double hz = 0.0;
+                tgt.rev = rev; tgt.pp = pingPong;
                 if (modeIdx == 0)
                 {   // Note pitch: la nota ES la velocidad del loop (el tono)
                     hz = 440.0 * std::pow (2.0, (v.note - 69 + pt) / 12.0);
-                    wlen = noteLen; scale = 1.0;
+                    tgt.wlen = noteLen; tgt.scale = 1.0;
                 }
                 else
                 {   // Sync / Free: la velocidad del loop es fija, el pitch solo cambia el contenido
-                    wlen = loopOut;
-                    scale = (cur->sr / hostSr) * std::pow (2.0, (v.note - 60 + pt) / 12.0);
+                    tgt.wlen = loopOut;
+                    tgt.scale = (cur->sr / hostSr) * std::pow (2.0, (v.note - 60 + pt) / 12.0);
                 }
-                auto advFor = [&] (double w) { return modeIdx == 0 ? w * hz / hostSr : 1.0; };
-                const Geo tgt = makeGeo (wlen, advFor (wlen), scale, st0, total, fadeOut);
+                // en ping-pong (modo Note) ida+vuelta = un ciclo, asi la nota no baja una octava
+                auto advFor = [&] (const Geo& g) { return modeIdx == 0 ? g.wlen * hz / hostSr * (g.pp ? 2.0 : 1.0) : 1.0; };
+                tgt.adv = advFor (tgt);
 
-                // Cambio de largo (RATE, LENGTH, BPM, modo) o de pitch: en vez de saltar, la voz hace un
-                // fundido cruzado de kChangeFadeMs entre el loop viejo y el nuevo. Si llega otro cambio
-                // durante el fundido, se aplica apenas termine (asi nunca hay un corte brusco).
+                // SNAP (se recalcula como maximo una vez por bloque y solo si cambio la zona)
+                if (snapOn && ! pingPong)
+                {
+                    const double P = tgt.wlen * tgt.scale;
+                    if (v.snapBlock != blockId && (std::abs (st0 - v.snapSt0) > 0.5 || std::abs (P - v.snapP) > 0.5))
+                    {
+                        v.snapOff = findSnap (st0, P);
+                        v.snapSt0 = st0; v.snapP = P; v.snapBlock = blockId;
+                    }
+                }
+                else { v.snapOff = 0.0; v.snapSt0 = -1.0e9; }
+                tgt.snapOff = v.snapOff;
+                finishGeo (tgt, st0);
+
+                // Cambio de largo, pitch, direccion o snap: en vez de saltar, la voz hace un fundido cruzado
+                // de kChangeFadeMs entre el loop viejo y el nuevo. Si llega otro cambio durante el fundido,
+                // se aplica apenas termine (asi nunca hay un corte brusco).
                 if (! v.hasGeo) { v.g = tgt; v.hasGeo = true; }
                 else
                 {
                     const bool changed = std::abs (tgt.wlen - v.g.wlen) > 1.0e-6 * v.g.wlen
                                       || std::abs (tgt.scale - v.g.scale) > 1.0e-6 * v.g.scale
+                                      || std::abs (tgt.snapOff - v.g.snapOff) > 0.25
+                                      || tgt.rev != v.g.rev || tgt.pp != v.g.pp
                                       || tgt.fadePre != v.g.fadePre;
-                    if (! changed)          v.g = tgt;
+                    if (! changed)            v.g = tgt;
                     else if (v.gfade <= 0.0f) { v.gg = v.g; v.gpos = v.pos; v.gfade = 1.0f; v.g = tgt; }
-                    else                    v.g = makeGeo (v.g.wlen, advFor (v.g.wlen), v.g.scale, st0, total, fadeOut);
+                    else                      { Geo k = v.g; k.adv = advFor (k); finishGeo (k, st0); v.g = k; }
                 }
 
                 for (int i = c; i < e; ++i)
@@ -450,7 +615,9 @@ private:
     juce::uint32 ageCounter = 0;
     Region reg;
     int modeIdx = 0;
-    bool rev = false;
+    bool rev = false, pingPong = false, snapOn = true, xfEqualPower = false;
+    double xfFrac = 0.1;
+    juce::uint32 blockId = 0;
     float vol = 0.7f;
     double relStep = 0.001, atkStep = 0.01, decStep = 0.001, stealStep = 0.01, hostSr = 44100.0;
     float sus = 1.0f, winDepth = 1.0f, winPeak = 0.5f, winSmooth = 0.0f, invPeak = 2.0f, invRest = 2.0f;
@@ -467,7 +634,7 @@ class MicroLooperEditor final : public juce::AudioProcessorEditor,
 public:
     explicit MicroLooperEditor (MicroLooper& p) : juce::AudioProcessorEditor (p), proc (p)
     {
-        setSize (560, 668);
+        setSize (560, 704);
         setOpaque (true);
 
         loadBtn.setButtonText ("LOAD SAMPLE");
@@ -500,6 +667,11 @@ public:
         styleToggle (tripBtn, "TRIP");
         styleToggle (dotBtn, "DOT");
         styleToggle (revBtn, "REVERSE");
+        styleToggle (ppBtn, "PING-PONG");
+        styleToggle (snapBtn, "SNAP");
+        styleToggle (eqpBtn, "EQ POWER");
+        snapBtn.setTooltip ("Ajusta el inicio del loop al punto donde la onda empalma mejor");
+        eqpBtn.setTooltip ("Curva del fundido: potencia constante (para partes distintas)");
         // TRIP y DOT no pueden estar activos a la vez
         tripBtn.onClick = [this] { if (tripBtn.getToggleState()) dotBtn.setToggleState (false, juce::sendNotification); };
         dotBtn.onClick  = [this] { if (dotBtn.getToggleState()) tripBtn.setToggleState (false, juce::sendNotification); };
@@ -521,6 +693,8 @@ public:
         setupKnob (pitchKnob, pitchLabel, "PITCH");
         setupKnob (depthKnob, depthLabel, "DEPTH");
         setupKnob (smoothKnob, smoothLabel, "SMOOTH");
+        setupKnob (xfKnob, xfLabel, "X-FADE");
+        xfKnob.setTextValueSuffix (" %");
         setupKnob (atkKnob, atkLabel, "ATTACK");
         setupKnob (holdKnob, holdLabel, "HOLD");
         setupKnob (decKnob, decLabel, "DECAY");
@@ -540,6 +714,10 @@ public:
         bpmAtt   = std::make_unique<A::ButtonAttachment> (proc.apvts, "sync", bpmBtn);
         tripAtt  = std::make_unique<A::ButtonAttachment> (proc.apvts, "trip", tripBtn);
         dotAtt   = std::make_unique<A::ButtonAttachment> (proc.apvts, "dot", dotBtn);
+        ppAtt    = std::make_unique<A::ButtonAttachment> (proc.apvts, "pingpong", ppBtn);
+        snapAtt  = std::make_unique<A::ButtonAttachment> (proc.apvts, "snap", snapBtn);
+        eqpAtt   = std::make_unique<A::ButtonAttachment> (proc.apvts, "xcurve", eqpBtn);
+        xfAtt    = std::make_unique<A::SliderAttachment> (proc.apvts, "xfade", xfKnob);
         modeAtt  = std::make_unique<A::ComboBoxAttachment> (proc.apvts, "mode", modeBox);
         rateAtt  = std::make_unique<A::SliderAttachment> (proc.apvts, "div", rateKnob);
         lenAtt   = std::make_unique<A::SliderAttachment> (proc.apvts, "length", lenKnob);
@@ -645,7 +823,7 @@ public:
         }
         g.setColour (juce::Colours::grey);
         g.setFont (13.0f);
-        g.drawText (proc.get ("reverse") > 0.5f ? "LOOPED SLICE (reverse)" : "LOOPED SLICE", sliceRect.reduced (10, 6), juce::Justification::topLeft);
+        g.drawText (juce::String ("LOOPED SLICE") + (proc.get ("pingpong") > 0.5f ? " (ping-pong)" : "") + (proc.get ("reverse") > 0.5f ? " (reverse)" : ""), sliceRect.reduced (10, 6), juce::Justification::topLeft);
         g.setColour (juce::Colours::white.withAlpha (0.85f));
         g.setFont (14.0f);
         g.drawText (info, sliceRect.reduced (10, 6), juce::Justification::topRight);
@@ -680,7 +858,7 @@ public:
             g.fillEllipse (box.getX() + box.getWidth() * peak - 5.0f, box.getY() - 5.0f, 10.0f, 10.0f);
             g.setColour (juce::Colours::grey);
             g.setFont (12.0f);
-            g.drawText ("LOOP SHAPE  (drag the point)", shapeRect.reduced (10, 4), juce::Justification::topLeft);
+            g.drawText ("LOOP SHAPE (drag)", shapeRect.reduced (10, 4), juce::Justification::topLeft);
         }
 
         // Grafica de la envolvente
@@ -721,10 +899,15 @@ public:
         bpmBtn.setBounds (148, 262, 62, 30);
         tripBtn.setBounds (214, 262, 58, 30);
         dotBtn.setBounds (276, 262, 52, 30);
-        revBtn.setBounds (336, 262, 110, 30);
+        revBtn.setBounds (334, 262, 96, 30);
+        ppBtn.setBounds (436, 262, 104, 30);
 
         envRect = { 440, 306, 100, 108 };
-        shapeRect = { 20, 552, 300, 100 };
+        shapeRect = { 20, 552, 200, 100 };
+        xfLabel.setBounds (228, 552, 104, 16);
+        xfKnob.setBounds (228, 568, 104, 92);
+        snapBtn.setBounds (228, 666, 100, 26);
+        eqpBtn.setBounds (332, 666, 100, 26);
         depthLabel.setBounds (332, 552, 104, 16);
         depthKnob.setBounds (332, 568, 104, 92);
         smoothLabel.setBounds (436, 552, 104, 16);
@@ -914,7 +1097,11 @@ private:
     juce::AudioParameterChoice* divParam = nullptr;
     std::unique_ptr<juce::FileChooser> chooser;
 
-    juce::TextButton loadBtn, revBtn, bpmBtn, tripBtn, dotBtn;
+    juce::TextButton loadBtn, revBtn, bpmBtn, tripBtn, dotBtn, ppBtn, snapBtn, eqpBtn;
+    juce::Slider xfKnob;
+    juce::Label xfLabel;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> ppAtt, snapAtt, eqpAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> xfAtt;
     juce::ComboBox modeBox;
     juce::Slider rateKnob, lenKnob, startKnob, pitchKnob, relKnob, volKnob, atkKnob, holdKnob, decKnob, susKnob, depthKnob, smoothKnob;
     juce::Label rateLabel, lenLabel, startLabel, pitchLabel, relLabel, volLabel, atkLabel, holdLabel, decLabel, susLabel, depthLabel, smoothLabel;
