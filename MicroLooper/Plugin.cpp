@@ -165,8 +165,10 @@ public:
                     lastBpm.store (juce::jmax (20.0, *b));
 
         {
+            // Si la interfaz tiene el candado en este instante, seguimos con el sample anterior.
+            // (Antes se ponia en nullptr y TODAS las notas se cortaban de golpe -> clic)
             const juce::SpinLock::ScopedTryLockType lk (sampleLock);
-            cur = lk.isLocked() ? sample : nullptr;
+            if (lk.isLocked()) cur = sample;
         }
         if (cur != nullptr && cur->buf.getNumSamples() < 4)
             cur = nullptr;
@@ -189,6 +191,7 @@ public:
             invPeak = 1.0f / winPeak;
             invRest = 1.0f / (1.0f - winPeak);
             decStep = (1.0 - (double) sus) / juce::jmax (1.0, (double) get ("decay") * 0.001 * hostSr);
+            stealStep = 1.0 / juce::jmax (1.0, kStealFadeMs * 0.001 * hostSr);
         }
 
         const int n = buf.getNumSamples();
@@ -234,9 +237,21 @@ private:
     {
         if (m.isNoteOn())
         {
+            // Polifonia llena: la voz mas vieja se apaga en kStealFadeMs en vez de cortarse de golpe (clic)
+            int sounding = 0;
+            Voice* oldest = nullptr;
+            for (auto& x : voices)
+                if (x.active && x.stage != 5)
+                {
+                    ++sounding;
+                    if (oldest == nullptr || x.age < oldest->age) oldest = &x;
+                }
+            if (sounding >= kMaxPolyphony && oldest != nullptr)
+                oldest->stage = 5;
+
             Voice* v = nullptr;
             for (auto& x : voices) if (! x.active) { v = &x; break; }
-            if (v == nullptr) { v = &voices[0]; for (auto& x : voices) if (x.age < v->age) v = &x; }
+            if (v == nullptr) { v = &voices[0]; for (auto& x : voices) if (x.env < v->env) v = &x; }
             *v = Voice { true, false, m.getNoteNumber(), m.getFloatVelocity(), 0.0f, 0.0, ++ageCounter };
         }
         else if (m.isNoteOff())
@@ -260,13 +275,27 @@ private:
         float* o1 = buf.getNumChannels() > 1 ? buf.getWritePointer (1) : nullptr;
         const int total = cur->buf.getNumSamples();
         const double loopOut = juce::jmax (2.0, reg.outSecs * hostSr);   // periodo del loop en muestras de salida
+        const double fadeOut = kLoopFadeMs * 0.001 * hostSr;             // duracion del fundido en muestras de salida
+
+        // Lee el sample en una posicion fraccional (interpolacion lineal, con vuelta al inicio del archivo)
+        auto tap = [&] (double idx, float& L, float& R)
+        {
+            const double fl = std::floor (idx);
+            const float fr = (float) (idx - fl);
+            int a = (int) ((juce::int64) fl % total);
+            if (a < 0) a += total;
+            const int b = a + 1 < total ? a + 1 : 0;
+            L = d0[a] + (d0[b] - d0[a]) * fr;
+            R = d1[a] + (d1[b] - d1[a]) * fr;
+        };
 
         for (int c = from; c < to; c += 32)
         {
             const int e = juce::jmin (c + 32, to);
             const float sp = startSm.skip (e - c);
             const float pt = pitchSm.skip (e - c);
-            const int st0 = (int) std::lround ((double) sp * 0.01 * total);
+            // posicion fraccional: al mover POSITION la zona se desliza suave, sin saltos de muestra entera
+            const double st0 = (double) sp * 0.01 * total;
 
             for (auto& v : voices)
             {
@@ -284,29 +313,51 @@ private:
                     wlen = loopOut; adv = 1.0;
                     scale = (cur->sr / hostSr) * std::pow (2.0, (v.note - 60 + pt) / 12.0);
                 }
-                const int span = juce::jmax (2, (int) std::ceil (wlen * scale));
-                const int st = juce::jlimit (0, juce::jmax (0, total - span), st0);
-                const bool wrapIdx = st + span > total;
+                const double P = wlen * scale;                       // largo real de una vuelta, en muestras del sample
+                const double st = juce::jlimit (0.0, juce::jmax (0.0, (double) total - P), st0);
                 const double invW = 1.0 / wlen;
+
+                // ---- Fundido automatico en el punto de repeticion (crossfade) ----
+                // Antes de volver al inicio, la salida se funde con el audio que esta justo ANTES del inicio
+                // del loop (o, si no hay espacio, con el que sigue DESPUES del final). Asi el final de cada
+                // vuelta empalma exactamente con el comienzo de la siguiente y desaparece el clic.
+                // Dura kLoopFadeMs, pero nunca mas del 25 % de la vuelta (para no cambiar el timbre en loops cortos).
+                const double X = juce::jmin (P * 0.25, fadeOut * adv * scale);
+                const bool useFade = X >= 1.0;
+                const bool fadePre = st >= X + 1.0 || st + P + X + 1.0 > (double) total;
+                const double invX = useFade ? 1.0 / X : 0.0;
 
                 for (int i = c; i < e; ++i)
                 {
-                    // Envolvente: Attack > Hold > Decay > Sustain > Release
-                    if (v.released && v.stage != 4) v.stage = 4;
+                    // Envolvente: Attack > Hold > Decay > Sustain > Release (+ 5 = corte rapido de voz robada)
+                    if (v.released && v.stage < 4) v.stage = 4;
                     if (v.stage == 0)      { v.env += (float) atkStep; if (v.env >= 1.0f) { v.env = 1.0f; v.holdCnt = 0; v.stage = holdSamples > 0 ? 1 : 2; } }
                     else if (v.stage == 1) { if (++v.holdCnt >= holdSamples) v.stage = 2; }
                     else if (v.stage == 2) { v.env -= (float) decStep; if (v.env <= sus) { v.env = sus; v.stage = 3; } }
                     else if (v.stage == 3) { v.env = sus; }
-                    else { v.env -= (float) relStep; if (v.env <= 0.0f) { v.active = false; break; } }
+                    else if (v.stage == 4) { v.env -= (float) relStep; if (v.env <= 0.0f) { v.active = false; break; } }
+                    else                   { v.env -= (float) stealStep; if (v.env <= 0.0f) { v.active = false; break; } }
 
-                    const double q = (rev ? wlen - v.pos : v.pos) * scale;
-                    int i0 = (int) q;
-                    const float fr = (float) (q - i0);
-                    if (i0 >= span) i0 %= span;
-                    int i1 = i0 + 1;
-                    if (i1 >= span) i1 = 0;
-                    int a = st + i0, b = st + i1;
-                    if (wrapIdx) { a %= total; b %= total; }
+                    double q = (rev ? wlen - v.pos : v.pos) * scale;
+                    if (q >= P) q -= P;
+                    if (q < 0.0) q = 0.0;
+
+                    float sl, sr;
+                    tap (st + q, sl, sr);
+                    if (useFade)
+                    {
+                        double t = -1.0, other = 0.0;
+                        if (fadePre)  { if (q > P - X) { t = (q - (P - X)) * invX; other = st + q - P; } }   // final -> pre-inicio
+                        else          { if (q < X)     { t = 1.0 - q * invX;       other = st + q + P; } }   // inicio <- post-final
+                        if (t >= 0.0)
+                        {
+                            const float w = (float) (t * t * (3.0 - 2.0 * t));   // curva suave (S)
+                            float ol, orr;
+                            tap (other, ol, orr);
+                            sl += (ol - sl) * w;
+                            sr += (orr - sr) * w;
+                        }
+                    }
                     // Forma del loop: ventana de volumen en cada vuelta (sin clics en el punto de union)
                     float gw = 1.0f;
                     if (winDepth > 0.0001f)
@@ -317,8 +368,8 @@ private:
                         gw = 1.0f - winDepth * (1.0f - (tri + winSmooth * (smo - tri)));
                     }
                     const float g = v.vel * v.env * vol * gw;
-                    const float l = (d0[a] + (d0[b] - d0[a]) * fr) * g;
-                    const float r = (d1[a] + (d1[b] - d1[a]) * fr) * g;
+                    const float l = sl * g;
+                    const float r = sr * g;
                     if (o1 != nullptr) { o0[i] += l; o1[i] += r; }
                     else o0[i] += 0.5f * (l + r);
 
@@ -333,13 +384,16 @@ private:
     juce::AudioFormatManager fm;
     juce::SpinLock sampleLock;
     std::shared_ptr<const Sample> sample, cur;
-    std::array<Voice, 8> voices;
+    static constexpr double kLoopFadeMs = 3.0;   // fundido automatico en cada repeticion del loop
+    static constexpr double kStealFadeMs = 3.0;  // fundido al robar una voz (polifonia llena)
+    static constexpr int kMaxPolyphony = 8;
+    std::array<Voice, kMaxPolyphony * 2> voices; // espacio extra para las voces que se estan apagando
     juce::uint32 ageCounter = 0;
     Region reg;
     int modeIdx = 0;
     bool rev = false;
     float vol = 0.7f;
-    double relStep = 0.001, atkStep = 0.01, decStep = 0.001, hostSr = 44100.0;
+    double relStep = 0.001, atkStep = 0.01, decStep = 0.001, stealStep = 0.01, hostSr = 44100.0;
     float sus = 1.0f, winDepth = 1.0f, winPeak = 0.5f, winSmooth = 0.0f, invPeak = 2.0f, invRest = 2.0f;
     int holdSamples = 0;
 
