@@ -204,6 +204,19 @@ public:
             handleMidi (meta.getMessage());
         }
         render (buf, pos, n);
+
+        // Protector de salida: transparente hasta 0.9; arriba de eso redondea suave y nunca pasa de 1.0
+        // (con acordes o samples fuertes la suma pasaba de 1.0 y el DAW recortaba duro = distorsion)
+        for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+        {
+            float* o = buf.getWritePointer (ch);
+            for (int i = 0; i < n; ++i)
+            {
+                const float a = std::abs (o[i]);
+                if (a > 0.9f)
+                    o[i] = std::copysign (0.9f + 0.1f * std::tanh ((a - 0.9f) * 10.0f), o[i]);
+            }
+        }
     }
 
     void getStateInformation (juce::MemoryBlock& d) override
@@ -231,7 +244,6 @@ public:
     std::atomic<double> lastBpm { 120.0 };
 
 private:
-    struct Voice { bool active = false, released = false; int note = 0; float vel = 0, env = 0; double pos = 0; juce::uint32 age = 0; int stage = 0, holdCnt = 0; };
 
     void handleMidi (const juce::MidiMessage& m)
     {
@@ -264,6 +276,27 @@ private:
         }
     }
 
+    // Geometria del loop de una voz: largo, velocidad, zona del sample y fundido de repeticion
+    struct Geo { double wlen = 2.0, adv = 1.0, scale = 1.0, P = 2.0, st = 0.0, X = 0.0, invX = 0.0, invW = 0.5; bool useFade = false, fadePre = true; };
+
+    Geo makeGeo (double wlen, double adv, double scale, double st0, int total, double fadeOut) const
+    {
+        Geo g;
+        g.wlen = wlen; g.adv = adv; g.scale = scale;
+        g.P = wlen * scale;                                            // largo real de una vuelta, en muestras del sample
+        g.st = juce::jlimit (0.0, juce::jmax (0.0, (double) total - g.P), st0);
+        g.invW = 1.0 / wlen;
+        // Fundido automatico en el punto de repeticion: dura kLoopFadeMs, pero nunca mas del 25 % de la vuelta
+        g.X = juce::jmin (g.P * 0.25, fadeOut * adv * scale);
+        g.useFade = g.X >= 1.0;
+        g.fadePre = g.st >= g.X + 1.0 || g.st + g.P + g.X + 1.0 > (double) total;
+        g.invX = g.useFade ? 1.0 / g.X : 0.0;
+        return g;
+    }
+
+    struct Voice { bool active = false, released = false; int note = 0; float vel = 0, env = 0; double pos = 0; juce::uint32 age = 0; int stage = 0, holdCnt = 0;
+                   Geo g, gg; double gpos = 0; float gfade = 0; bool hasGeo = false; };   // gg/gpos/gfade = loop viejo que se esta apagando
+
     void render (juce::AudioBuffer<float>& buf, int from, int to)
     {
         if (to <= from) return;
@@ -274,8 +307,10 @@ private:
         float* o0 = buf.getWritePointer (0);
         float* o1 = buf.getNumChannels() > 1 ? buf.getWritePointer (1) : nullptr;
         const int total = cur->buf.getNumSamples();
-        const double loopOut = juce::jmax (2.0, reg.outSecs * hostSr);   // periodo del loop en muestras de salida
-        const double fadeOut = kLoopFadeMs * 0.001 * hostSr;             // duracion del fundido en muestras de salida
+        const double loopOut = juce::jmax (2.0, reg.outSecs * hostSr);                                        // modos Rate
+        const double noteLen = juce::jlimit (2.0, juce::jmax (2.0, (double) total), reg.outSecs * cur->sr);  // modo Note
+        const double fadeOut = kLoopFadeMs * 0.001 * hostSr;
+        const float changeStep = (float) (1.0 / juce::jmax (1.0, kChangeFadeMs * 0.001 * hostSr));
 
         // Lee el sample en una posicion fraccional (interpolacion lineal, con vuelta al inicio del archivo)
         auto tap = [&] (double idx, float& L, float& R)
@@ -289,43 +324,86 @@ private:
             R = d1[a] + (d1[b] - d1[a]) * fr;
         };
 
+        // Lee una muestra del loop con la geometria g y avanza la posicion p
+        auto readLoop = [&] (const Geo& g, double& p, float& L, float& R, double stRaw)
+        {
+            const double st = juce::jlimit (0.0, juce::jmax (0.0, (double) total - g.P), stRaw);
+            if (p >= g.wlen) p = std::fmod (p, g.wlen);
+            double q = (rev ? g.wlen - p : p) * g.scale;
+            if (q >= g.P) q -= g.P;
+            if (q < 0.0) q = 0.0;
+
+            tap (st + q, L, R);
+            // Antes de volver al inicio, la salida se funde con el audio que esta justo ANTES del inicio
+            // (o, si no hay espacio, con el que sigue DESPUES del final): el final empalma con el comienzo.
+            if (g.useFade)
+            {
+                double t = -1.0, other = 0.0;
+                if (g.fadePre) { if (q > g.P - g.X) { t = juce::jmin (1.0, (q - (g.P - g.X)) * g.invX); other = st + q - g.P; } }
+                else           { if (q < g.X)       { t = 1.0 - q * g.invX;                              other = st + q + g.P; } }
+                if (t >= 0.0)
+                {
+                    const float w = (float) (t * t * (3.0 - 2.0 * t));
+                    float ol, orr;
+                    tap (other, ol, orr);
+                    L += (ol - L) * w;
+                    R += (orr - R) * w;
+                }
+            }
+            // Forma del loop: ventana de volumen en cada vuelta
+            if (winDepth > 0.0001f)
+            {
+                const float xw = juce::jlimit (0.0f, 1.0f, (float) (p * g.invW));
+                const float tri = juce::jlimit (0.0f, 1.0f, xw < winPeak ? xw * invPeak : (1.0f - xw) * invRest);
+                const float smo = tri * tri * (3.0f - 2.0f * tri);
+                const float gw = 1.0f - winDepth * (1.0f - (tri + winSmooth * (smo - tri)));
+                L *= gw; R *= gw;
+            }
+            p += g.adv;
+            if (p >= g.wlen) { p -= g.wlen; if (p >= g.wlen) p = std::fmod (p, g.wlen); }
+        };
+
         for (int c = from; c < to; c += 32)
         {
             const int e = juce::jmin (c + 32, to);
-            const float sp = startSm.skip (e - c);
+            // POSITION se calcula muestra por muestra (fraccional): al moverla la zona se desliza sin saltos
+            std::array<double, 32> stArr;
+            for (int k = 0; k < e - c; ++k) stArr[(size_t) k] = (double) startSm.getNextValue() * 0.01 * total;
+            const double st0 = stArr[(size_t) (e - c - 1)];
             const float pt = pitchSm.skip (e - c);
-            // posicion fraccional: al mover POSITION la zona se desliza suave, sin saltos de muestra entera
-            const double st0 = (double) sp * 0.01 * total;
 
             for (auto& v : voices)
             {
                 if (! v.active) continue;
 
                 // wlen = duracion de una vuelta, adv = avance por muestra, scale = muestras de sample por unidad
-                double wlen, adv, scale;
+                double wlen, scale, hz = 0.0;
                 if (modeIdx == 0)
                 {   // Note pitch: la nota ES la velocidad del loop (el tono)
-                    const double hz = 440.0 * std::pow (2.0, (v.note - 69 + pt) / 12.0);
-                    wlen = (double) reg.len; adv = wlen * hz / hostSr; scale = 1.0;
+                    hz = 440.0 * std::pow (2.0, (v.note - 69 + pt) / 12.0);
+                    wlen = noteLen; scale = 1.0;
                 }
                 else
                 {   // Sync / Free: la velocidad del loop es fija, el pitch solo cambia el contenido
-                    wlen = loopOut; adv = 1.0;
+                    wlen = loopOut;
                     scale = (cur->sr / hostSr) * std::pow (2.0, (v.note - 60 + pt) / 12.0);
                 }
-                const double P = wlen * scale;                       // largo real de una vuelta, en muestras del sample
-                const double st = juce::jlimit (0.0, juce::jmax (0.0, (double) total - P), st0);
-                const double invW = 1.0 / wlen;
+                auto advFor = [&] (double w) { return modeIdx == 0 ? w * hz / hostSr : 1.0; };
+                const Geo tgt = makeGeo (wlen, advFor (wlen), scale, st0, total, fadeOut);
 
-                // ---- Fundido automatico en el punto de repeticion (crossfade) ----
-                // Antes de volver al inicio, la salida se funde con el audio que esta justo ANTES del inicio
-                // del loop (o, si no hay espacio, con el que sigue DESPUES del final). Asi el final de cada
-                // vuelta empalma exactamente con el comienzo de la siguiente y desaparece el clic.
-                // Dura kLoopFadeMs, pero nunca mas del 25 % de la vuelta (para no cambiar el timbre en loops cortos).
-                const double X = juce::jmin (P * 0.25, fadeOut * adv * scale);
-                const bool useFade = X >= 1.0;
-                const bool fadePre = st >= X + 1.0 || st + P + X + 1.0 > (double) total;
-                const double invX = useFade ? 1.0 / X : 0.0;
+                // Cambio de largo (RATE, LENGTH, BPM, modo) o de pitch: en vez de saltar, la voz hace un
+                // fundido cruzado de kChangeFadeMs entre el loop viejo y el nuevo. Si llega otro cambio
+                // durante el fundido, se aplica apenas termine (asi nunca hay un corte brusco).
+                if (! v.hasGeo) { v.g = tgt; v.hasGeo = true; }
+                else
+                {
+                    const bool changed = std::abs (tgt.wlen - v.g.wlen) > 1.0e-6 * v.g.wlen
+                                      || std::abs (tgt.scale - v.g.scale) > 1.0e-6 * v.g.scale
+                                      || tgt.fadePre != v.g.fadePre;
+                    if (! changed)          v.g = tgt;
+                    else if (v.gfade <= 0.0f) { v.gg = v.g; v.gpos = v.pos; v.gfade = 1.0f; v.g = tgt; }
+                    else                    v.g = makeGeo (v.g.wlen, advFor (v.g.wlen), v.g.scale, st0, total, fadeOut);
+                }
 
                 for (int i = c; i < e; ++i)
                 {
@@ -338,43 +416,23 @@ private:
                     else if (v.stage == 4) { v.env -= (float) relStep; if (v.env <= 0.0f) { v.active = false; break; } }
                     else                   { v.env -= (float) stealStep; if (v.env <= 0.0f) { v.active = false; break; } }
 
-                    double q = (rev ? wlen - v.pos : v.pos) * scale;
-                    if (q >= P) q -= P;
-                    if (q < 0.0) q = 0.0;
-
                     float sl, sr;
-                    tap (st + q, sl, sr);
-                    if (useFade)
+                    readLoop (v.g, v.pos, sl, sr, stArr[(size_t) (i - c)]);
+                    if (v.gfade > 0.0f)
                     {
-                        double t = -1.0, other = 0.0;
-                        if (fadePre)  { if (q > P - X) { t = (q - (P - X)) * invX; other = st + q - P; } }   // final -> pre-inicio
-                        else          { if (q < X)     { t = 1.0 - q * invX;       other = st + q + P; } }   // inicio <- post-final
-                        if (t >= 0.0)
-                        {
-                            const float w = (float) (t * t * (3.0 - 2.0 * t));   // curva suave (S)
-                            float ol, orr;
-                            tap (other, ol, orr);
-                            sl += (ol - sl) * w;
-                            sr += (orr - sr) * w;
-                        }
+                        float gl, gr;
+                        readLoop (v.gg, v.gpos, gl, gr, stArr[(size_t) (i - c)]);
+                        const float w = v.gfade * v.gfade * (3.0f - 2.0f * v.gfade);
+                        sl += (gl - sl) * w;
+                        sr += (gr - sr) * w;
+                        v.gfade -= changeStep;
                     }
-                    // Forma del loop: ventana de volumen en cada vuelta (sin clics en el punto de union)
-                    float gw = 1.0f;
-                    if (winDepth > 0.0001f)
-                    {
-                        const float xw = (float) (v.pos * invW);
-                        const float tri = xw < winPeak ? xw * invPeak : (1.0f - xw) * invRest;
-                        const float smo = tri * tri * (3.0f - 2.0f * tri);
-                        gw = 1.0f - winDepth * (1.0f - (tri + winSmooth * (smo - tri)));
-                    }
-                    const float g = v.vel * v.env * vol * gw;
+
+                    const float g = v.vel * v.env * vol;
                     const float l = sl * g;
                     const float r = sr * g;
                     if (o1 != nullptr) { o0[i] += l; o1[i] += r; }
                     else o0[i] += 0.5f * (l + r);
-
-                    v.pos += adv;
-                    if (v.pos >= wlen) { v.pos -= wlen; if (v.pos >= wlen) v.pos = std::fmod (v.pos, wlen); }
                 }
             }
         }
@@ -386,6 +444,7 @@ private:
     std::shared_ptr<const Sample> sample, cur;
     static constexpr double kLoopFadeMs = 3.0;   // fundido automatico en cada repeticion del loop
     static constexpr double kStealFadeMs = 3.0;  // fundido al robar una voz (polifonia llena)
+    static constexpr double kChangeFadeMs = 12.0; // fundido cruzado al cambiar RATE/LENGTH/pitch/modo
     static constexpr int kMaxPolyphony = 8;
     std::array<Voice, kMaxPolyphony * 2> voices; // espacio extra para las voces que se estan apagando
     juce::uint32 ageCounter = 0;
@@ -451,6 +510,12 @@ public:
         addAndMakeVisible (modeBox);
 
         setupKnob (rateKnob, rateLabel, "RATE");
+        // RATE tiene solo 10 pasos: con la sensibilidad normal habia que arrastrar ~25 px por paso y la
+        // perilla se sentia dura/trabada. Ahora cada paso son ~9 px, la rueda del mouse avanza de a un paso
+        // y doble clic vuelve a 1/4.
+        rateKnob.setMouseDragSensitivity (90);
+        rateKnob.setScrollWheelEnabled (true);
+        rateKnob.setDoubleClickReturnValue (true, 4.0);
         setupKnob (lenKnob, lenLabel, "LENGTH");
         setupKnob (startKnob, startLabel, "POSITION");
         setupKnob (pitchKnob, pitchLabel, "PITCH");
